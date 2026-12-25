@@ -14,6 +14,32 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from config import Config
+from film4k_vod import (
+    DEFAULT_FILM4K_BASE_URL,
+    PngStreamUnwrapper,
+    build_title_links,
+    crawl_manager,
+    decode_proxy_url,
+    export_json_payload,
+    export_m3u,
+    export_ndjson,
+    export_txt,
+    extract_slug_from_input,
+    fetch_vod_genres,
+    fetch_vod_home,
+    fetch_vod_suggest,
+    fetch_vod_watch,
+    get_film4k_vod_base_url,
+    get_vod_client,
+    get_vod_headers,
+    is_allowed_film4k_host,
+    is_safe_public_url,
+    make_proxy_url,
+    normalize_media_type,
+    pick_locale_value,
+    rewrite_m3u8,
+    verify_proxy_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +92,45 @@ def get_film4k_cookie() -> str:
 
 
 def get_film4k_base_url() -> str:
-    return getattr(Config, "FILM4K_BASE_URL", "https://film4k.net").rstrip("/")
+    raw = getattr(Config, "FILM4K_BASE_URL", DEFAULT_FILM4K_BASE_URL).strip()
+    if not raw or "film4k.net" in raw.lower():
+        return DEFAULT_FILM4K_BASE_URL
+    return raw.rstrip("/")
+
+
+def _get_film4k_proxy_base(request: Request, api_key: str = "") -> str:
+    base_addon = getattr(Config, "ADDON_URL", "").rstrip("/")
+    if not base_addon or base_addon.startswith("http://localhost") or base_addon.startswith("http://127.0.0.1"):
+        scheme = request.headers.get("x-forwarded-proto") or request.url.scheme
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host") or f"127.0.0.1:{Config.PORT}"
+        base_addon = f"{scheme}://{host}"
+    key_part = f"/{api_key}" if api_key else ""
+    return f"{base_addon}{key_part}/film4k"
+
+
+VOD_GENRE_OPTIONS = [
+    "Tất cả",
+    "Phim Chính Kịch",
+    "Phim Hành Động",
+    "Phim Phiêu Lưu",
+    "Phim Giả Tượng",
+    "Phim Khoa Học Viễn Tưởng",
+    "Phim Hài",
+    "Phim Kinh Dị",
+    "Phim Hình Sự",
+    "Phim Bí Ẩn",
+    "Phim Lãng Mạn",
+    "Phim Gia Đình",
+    "Phim Hoạt Hình",
+    "Phim Chiến Tranh",
+    "Phim Lịch Sử",
+    "Phim Tài Liệu",
+    "Phim Gây Cấn",
+    "Action & Adventure",
+    "Sci-Fi & Fantasy",
+    "Chương Trình Truyền Hình",
+    "Kids",
+]
 
 
 def get_film4k_client() -> httpx.AsyncClient:
@@ -343,28 +407,49 @@ async def resolve_film4k_stream(item_id: str) -> Optional[Dict[str, Any]]:
 def get_film4k_manifest(api_key: str = "") -> Dict[str, Any]:
     show_on_board = getattr(Config, "ENABLE_BOARD_FILM4K_TV", True)
     main_req = not show_on_board
+    base_url = get_film4k_base_url()
 
     return {
         "id": "com.stremio.film4k.tv",
-        "version": "1.0.0",
-        "name": "Film4k - Kênh Truyền Hình & Trực Tiếp TV",
-        "description": "Xem 200+ kênh truyền hình Việt Nam, K+, Thể Thao, Quốc Tế & Sự Kiện Thể Thao Trực Tiếp Full HD từ Film4k.net",
-        "logo": "https://film4k.net/favicon-32.png",
+        "version": "2.0.0",
+        "name": "Film4k.pl - Phim 4K, Series & Live TV",
+        "description": "Xem 5,200+ phim lẻ & series 4K/Full HD (tự động giải mã APNG HLS) cùng 200+ kênh truyền hình Việt Nam & sự kiện thể thao từ Film4k.pl",
+        "logo": f"{base_url}/favicon-32.png",
         "resources": [
             "catalog",
             {
                 "name": "meta",
-                "types": ["tv"],
+                "types": ["movie", "series", "tv"],
                 "idPrefixes": ["film4k:"]
             },
             {
                 "name": "stream",
-                "types": ["tv"],
-                "idPrefixes": ["film4k:"]
+                "types": ["movie", "series", "tv"],
+                "idPrefixes": ["film4k:", "tt"]
             }
         ],
-        "types": ["tv"],
+        "types": ["movie", "series", "tv"],
         "catalogs": [
+            {
+                "type": "movie",
+                "id": "film4k_movies",
+                "name": "Film4k.pl - Phim Lẻ 4K / HD",
+                "extra": [
+                    {"name": "genre", "options": VOD_GENRE_OPTIONS, "isRequired": main_req},
+                    {"name": "search", "isRequired": False},
+                    {"name": "skip", "isRequired": False}
+                ]
+            },
+            {
+                "type": "series",
+                "id": "film4k_series",
+                "name": "Film4k.pl - Phim Bộ / Series",
+                "extra": [
+                    {"name": "genre", "options": VOD_GENRE_OPTIONS, "isRequired": main_req},
+                    {"name": "search", "isRequired": False},
+                    {"name": "skip", "isRequired": False}
+                ]
+            },
             {
                 "type": "tv",
                 "id": "film4k_tv_channels",
@@ -444,6 +529,62 @@ async def catalog_endpoint(
                         skip_val = 0
 
     metas = []
+    base_url = get_film4k_base_url()
+    default_logo = f"{base_url}/favicon-32.png"
+
+    # 0. VOD Movies & Series Catalogs (Film4k.pl)
+    if id in ("film4k_movies", "film4k_series") or type in ("movie", "series"):
+        vod_type = "tv" if (id == "film4k_series" or type == "series") else "movie"
+        stremio_type = "series" if vod_type == "tv" else "movie"
+        page = max(1, (skip_val // 24) + 1)
+        data = await fetch_vod_home(
+            page=page,
+            media_type=vod_type,
+            genre=genre_filter,
+            query=search_query,
+        )
+        for it in data.get("list") or []:
+            slug = str(it.get("slug") or "").strip()
+            if not slug:
+                continue
+            title = pick_locale_value(it.get("title"), "vi") or pick_locale_value(it.get("title"), "en") or slug
+            poster = pick_locale_value(it.get("poster"), "vi") or default_logo
+            backdrop = str(it.get("backdrop") or "") or poster
+            overview = pick_locale_value(it.get("overview"), "vi")
+            raw_genres = it.get("genres")
+            if isinstance(raw_genres, dict):
+                genres = [str(g) for g in (raw_genres.get("vi") or raw_genres.get("en") or [])]
+            elif isinstance(raw_genres, list):
+                genres = [str(g) for g in raw_genres]
+            else:
+                genres = []
+            max_res = str(it.get("maxRes") or "")
+            badges = []
+            if max_res:
+                badges.append(max_res)
+            if it.get("viDub"):
+                badges.append("Lồng tiếng")
+            if it.get("viSubs"):
+                badges.append("Vietsub")
+            desc = overview
+            if badges:
+                desc = f"[{' • '.join(badges)}]\n{overview}".strip()
+
+            meta_item: Dict[str, Any] = {
+                "id": f"film4k:{stremio_type}:{slug}",
+                "type": stremio_type,
+                "name": title,
+                "poster": poster,
+                "background": backdrop,
+                "description": desc,
+                "genres": genres,
+                "releaseInfo": str(it.get("year") or ""),
+            }
+            if it.get("score"):
+                meta_item["imdbRating"] = str(it["score"])
+            metas.append(meta_item)
+
+        return JSONResponse({"metas": metas})
 
     # 1. Live Events Catalog
     if id == "film4k_tv_events":
@@ -451,7 +592,7 @@ async def catalog_endpoint(
         for ev in events:
             ev_id = ev.get("id", "")
             title = ev.get("title") or "Sự kiện trực tiếp"
-            image = ev.get("image") or "https://film4k.net/favicon-32.png"
+            image = ev.get("image") or default_logo
             status = ev.get("status") or "live"
             
             # Search filter
@@ -489,7 +630,7 @@ async def catalog_endpoint(
         for ch in channels:
             ch_id = ch.get("id", "")
             name = ch.get("name") or ch_id
-            logo = ch.get("logo") or "https://film4k.net/favicon-32.png"
+            logo = ch.get("logo") or default_logo
             category = ch.get("category") or "Kênh Khác"
             number = ch.get("number")
 
@@ -507,7 +648,7 @@ async def catalog_endpoint(
                     continue
 
             number_prefix = f"#{number} " if number else ""
-            desc = f"Kênh {name} ({category})\nNguồn phát: Film4k.net HLS Full HD / HD"
+            desc = f"Kênh {name} ({category})\nNguồn phát: Film4k.pl HLS Full HD / HD"
 
             metas.append({
                 "id": f"film4k:channel:{ch_id}",
@@ -538,6 +679,50 @@ async def meta_endpoint(type: str, id: str, api_key: str = ""):
     if not getattr(Config, "ENABLE_SOURCE_FILM4K_TV", True):
         raise HTTPException(status_code=404, detail="Film4k Live TV is disabled")
 
+    default_logo = f"{get_film4k_base_url()}/favicon-32.png"
+
+    # VOD Movie / Series Meta
+    if id.startswith("film4k:movie:") or id.startswith("film4k:series:"):
+        parts = id.split(":")
+        stremio_type = parts[1] if len(parts) > 1 else type
+        slug = parts[2] if len(parts) > 2 else ""
+        watch = await fetch_vod_watch(slug)
+        if not watch:
+            raise HTTPException(status_code=404, detail="Film4k title not found")
+        built = build_title_links(watch)
+        meta_obj: Dict[str, Any] = {
+            "id": f"film4k:{stremio_type}:{built['slug']}",
+            "type": stremio_type,
+            "name": built["title"],
+            "poster": built["poster"] or default_logo,
+            "background": built["backdrop"] or built["poster"] or default_logo,
+            "description": built["overview"],
+            "genres": built["genres"],
+            "releaseInfo": str(built["year"] or ""),
+        }
+        if built.get("country"):
+            meta_obj["country"] = built["country"]
+        if built.get("score"):
+            meta_obj["imdbRating"] = str(built["score"])
+        if stremio_type == "series":
+            videos = []
+            for ep in watch.get("episodes") or []:
+                s_num = int(ep.get("season") or 1)
+                e_num = int(ep.get("episode") or 1)
+                ep_item: Dict[str, Any] = {
+                    "id": f"film4k:series:{built['slug']}:{s_num}:{e_num}",
+                    "season": s_num,
+                    "episode": e_num,
+                    "title": str(ep.get("title") or f"Tập {e_num}"),
+                    "overview": str(ep.get("overview") or ""),
+                    "thumbnail": str(ep.get("still") or built["backdrop"] or ""),
+                }
+                if ep.get("airDate"):
+                    ep_item["released"] = str(ep["airDate"])
+                videos.append(ep_item)
+            meta_obj["videos"] = videos
+        return JSONResponse({"meta": meta_obj})
+
     is_event = "event:" in id
     clean_id = id.replace("film4k:channel:", "").replace("film4k:event:", "").replace("film4k:", "")
 
@@ -551,14 +736,14 @@ async def meta_endpoint(type: str, id: str, api_key: str = ""):
                     "id": id,
                     "type": "tv",
                     "name": f"Sự kiện {clean_id}",
-                    "poster": "https://film4k.net/favicon-32.png",
+                    "poster": default_logo,
                     "description": "Sự kiện trực tiếp Film4k",
                     "genres": ["Thể Thao", "Trực Tiếp"]
                 }
             })
         
         title = found.get("title") or clean_id
-        image = found.get("image") or "https://film4k.net/favicon-32.png"
+        image = found.get("image") or default_logo
         status = found.get("status") or "live"
         return JSONResponse({
             "meta": {
@@ -577,7 +762,7 @@ async def meta_endpoint(type: str, id: str, api_key: str = ""):
         channels = await fetch_film4k_channels()
         found = next((c for c in channels if c.get("id") == clean_id), None)
         name = found.get("name") if found else clean_id
-        logo = found.get("logo") if found else "https://film4k.net/favicon-32.png"
+        logo = found.get("logo") if found else default_logo
         category = found.get("category") if found else "Kênh Truyền Hình"
         number = found.get("number") if found else ""
 
@@ -599,12 +784,140 @@ async def meta_endpoint(type: str, id: str, api_key: str = ""):
 # ------------------------------------------------------------------
 # Stream Endpoints (Stremio & Direct)
 # ------------------------------------------------------------------
+async def _resolve_imdb_to_film4k_slug(imdb_id: str, media_type: str) -> Optional[str]:
+    """Lookup Cinemeta metadata for an IMDb id and match it on Film4k.pl search suggest."""
+    c_type = "series" if media_type == "series" else "movie"
+    client = get_vod_client()
+    try:
+        r = await client.get(f"https://v3-cinemeta.strem.io/meta/{c_type}/{imdb_id}.json")
+        if r.status_code != 200:
+            return None
+        meta = (r.json() or {}).get("meta") or {}
+    except Exception as exc:
+        logger.debug("Cinemeta lookup failed for %s: %s", imdb_id, exc)
+        return None
+
+    name = str(meta.get("name") or "").strip()
+    if not name:
+        return None
+    year_str = str(meta.get("year") or meta.get("releaseInfo") or "")[:4]
+    year_int = int(year_str) if year_str.isdigit() else None
+    norm_target = normalize_text(name)
+    want_type = "tv" if c_type == "series" else "movie"
+
+    suggestions = await fetch_vod_suggest(name)
+    best_slug = None
+    best_score = -1
+    for item in suggestions:
+        s_slug = str(item.get("slug") or "").strip()
+        if not s_slug:
+            continue
+        s_type = normalize_media_type(item.get("mediaType"))
+        if s_type and s_type != want_type:
+            continue
+        t_en = normalize_text(pick_locale_value(item.get("title"), "en"))
+        t_vi = normalize_text(pick_locale_value(item.get("title"), "vi"))
+        score = 0
+        if t_en == norm_target or t_vi == norm_target:
+            score += 10
+        elif norm_target and (norm_target in t_en or norm_target in t_vi):
+            score += 5
+        s_year = item.get("year")
+        if year_int and s_year:
+            try:
+                if int(s_year) == year_int:
+                    score += 5
+                elif abs(int(s_year) - year_int) <= 1:
+                    score += 2
+            except Exception:
+                pass
+        if score > best_score and score >= 5:
+            best_score = score
+            best_slug = s_slug
+    return best_slug
+
+
 @film4k_router.get("/stream/{type}/{id}.json")
 @film4k_router.get("/film4k/stream/{type}/{id}.json")
 @film4k_router.get("/{api_key}/film4k/stream/{type}/{id}.json")
 async def stream_endpoint(request: Request, type: str, id: str, api_key: str = ""):
     if not getattr(Config, "ENABLE_SOURCE_FILM4K_TV", True):
         return JSONResponse({"streams": []})
+
+    proxy_base = _get_film4k_proxy_base(request, api_key)
+
+    # VOD Movie / Series / IMDb stream resolution
+    if id.startswith("film4k:movie:") or id.startswith("film4k:series:") or id.startswith("tt"):
+        slug = ""
+        season: Optional[int] = None
+        episode: Optional[int] = None
+
+        if id.startswith("film4k:movie:"):
+            slug = id.split(":", 2)[2].strip()
+        elif id.startswith("film4k:series:"):
+            parts = id.split(":")
+            slug = parts[2].strip() if len(parts) > 2 else ""
+            if len(parts) > 4:
+                try:
+                    season = int(parts[3])
+                    episode = int(parts[4])
+                except ValueError:
+                    season = None
+                    episode = None
+        elif id.startswith("tt"):
+            parts = id.split(":")
+            imdb_id = parts[0]
+            if len(parts) >= 3:
+                try:
+                    season = int(parts[1])
+                    episode = int(parts[2])
+                except ValueError:
+                    season = None
+                    episode = None
+            slug = await _resolve_imdb_to_film4k_slug(imdb_id, type) or ""
+
+        if not slug:
+            return JSONResponse({"streams": []})
+
+        watch = await fetch_vod_watch(slug)
+        if not watch:
+            return JSONResponse({"streams": []})
+
+        built = build_title_links(watch, proxy_base=proxy_base)
+        candidates = built.get("videos") or []
+        if season is not None and episode is not None:
+            candidates = [
+                v for v in candidates
+                if v.get("season") == season and v.get("episode") == episode
+            ]
+
+        vod_streams: List[Dict[str, Any]] = []
+        for v in candidates:
+            badges = []
+            if v.get("max_res"):
+                badges.append(v["max_res"])
+            if v.get("vi_dub"):
+                badges.append("Lồng tiếng")
+            if v.get("vi_subs"):
+                badges.append("Vietsub")
+            badge_str = " • ".join(badges) if badges else "HLS"
+            ep_tag = f" S{int(v['season']):02d}E{int(v['episode']):02d}" if v.get("season") is not None and v.get("episode") is not None else ""
+            title_line = f"{v['title']}{ep_tag}\n[{v['server']} • {badge_str} • APNG Proxy]"
+            if v.get("playable_url"):
+                vod_streams.append({
+                    "name": f"Film4k.pl {v.get('max_res') or 'HD'}",
+                    "title": title_line,
+                    "url": v["playable_url"],
+                    "behaviorHints": {"notWebReady": False},
+                })
+            if v.get("permalink_url"):
+                vod_streams.append({
+                    "name": f"Film4k.pl [Link cố định]",
+                    "title": f"{v['title']}{ep_tag}\n[{v['server']} • Permalink M3U8]",
+                    "url": v["permalink_url"],
+                    "behaviorHints": {"notWebReady": False},
+                })
+        return JSONResponse({"streams": vod_streams})
 
     clean_id = id.replace("film4k:channel:", "").replace("film4k:event:", "").replace("film4k:", "")
     stream_data = await resolve_film4k_stream(clean_id)
@@ -614,6 +927,7 @@ async def stream_endpoint(request: Request, type: str, id: str, api_key: str = "
 
     stream_url = stream_data["url"]
     hls_url = convert_to_hls_url(stream_url)
+    base_url = get_film4k_base_url()
     
     # Check if channel name is known
     ch = _channels_by_id.get(clean_id)
@@ -641,7 +955,7 @@ async def stream_endpoint(request: Request, type: str, id: str, api_key: str = "
             "proxyHeaders": {
                 "request": {
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                    "Referer": "https://film4k.net/tv"
+                    "Referer": f"{base_url}/tv"
                 }
             }
         }
@@ -680,7 +994,7 @@ async def stream_endpoint(request: Request, type: str, id: str, api_key: str = "
                 "proxyHeaders": {
                     "request": {
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                        "Referer": "https://film4k.net/tv"
+                        "Referer": f"{base_url}/tv"
                     }
                 }
             }
@@ -872,14 +1186,19 @@ async def film4k_status():
     channels = await fetch_film4k_channels()
     events = await fetch_film4k_events()
     cookie = get_film4k_cookie()
+    crawl_st = crawl_manager.get_status()
     
     return JSONResponse({
         "status": "online" if len(channels) > 0 else "offline",
+        "vod_base_url": get_film4k_vod_base_url(),
         "channels_count": len(channels),
         "events_count": len(events),
         "cookie_configured": bool(cookie),
         "cookie_preview": cookie[:30] + "..." if cookie else "None",
-        "cache_entries": len(_film4k_cache)
+        "cache_entries": len(_film4k_cache),
+        "crawl_status": crawl_st["state"],
+        "cached_crawl_titles": crawl_st["resolved_titles"],
+        "cached_crawl_videos": crawl_st["total_videos"],
     })
 
 
@@ -904,7 +1223,7 @@ async def web_tv_player():
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Film4k Live TV - Xem 200+ Kênh Truyền Hình & Thể Thao</title>
-  <link rel="icon" href="https://film4k.net/favicon-32.png">
+  <link rel="icon" href="{get_film4k_base_url()}/favicon-32.png">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/shaka-player/4.7.11/shaka-player.compiled.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1039,11 +1358,14 @@ async def web_tv_player():
 <body>
   <header>
     <a href="/dashboard" class="brand">
-      <img src="https://film4k.net/favicon-32.png" alt="Film4k">
+      <img src="{get_film4k_base_url()}/favicon-32.png" alt="Film4k">
       <span>Film4k Live TV</span>
       <span class="badge-live">200+ CHANNELS</span>
     </a>
     <div style="display: flex; gap: 8px;">
+      <a href="/film4k/videos" class="btn btn-outline" title="Lấy toàn bộ link phim & series Film4k.pl">
+        <i class="fa-solid fa-film"></i> Lấy Link Video VOD
+      </a>
       <a href="/film4k/playlist.m3u" class="btn btn-outline" title="Tải file M3U cho TiviMate / VLC">
         <i class="fa-solid fa-file-arrow-down"></i> Tải M3U Playlist
       </a>
@@ -1451,3 +1773,981 @@ async def web_tv_player():
 """
     return HTMLResponse(content=html)
 
+
+
+# ==================================================================
+# Film4k.pl VOD HLS/APNG-Unwrapping Proxy Routes
+# ==================================================================
+def _validate_proxy_target(u: str, s: str, require_film4k_host_if_unsigned: bool = True) -> str:
+    """Decode and validate a proxied target URL with HMAC + SSRF protection."""
+    target_url = decode_proxy_url(u)
+    if not target_url or not is_safe_public_url(target_url):
+        raise HTTPException(status_code=403, detail="Forbidden proxy target URL")
+    sig_ok = verify_proxy_token(u, s)
+    if not sig_ok:
+        if not require_film4k_host_if_unsigned or not is_allowed_film4k_host(target_url):
+            raise HTTPException(status_code=403, detail="Invalid signature or disallowed host")
+    return target_url
+
+
+@film4k_router.get("/vod/hls")
+@film4k_router.get("/vod/hls.m3u8")
+@film4k_router.get("/film4k/vod/hls")
+@film4k_router.get("/film4k/vod/hls.m3u8")
+@film4k_router.get("/{api_key}/film4k/vod/hls")
+@film4k_router.get("/{api_key}/film4k/vod/hls.m3u8")
+async def vod_hls_proxy(request: Request, u: str = "", s: str = "", api_key: str = ""):
+    """Fetch an upstream Film4k.pl HLS playlist and rewrite URLs through our APNG-unwrapping proxy."""
+    target_url = _validate_proxy_target(u, s, require_film4k_host_if_unsigned=True)
+    proxy_base = _get_film4k_proxy_base(request, api_key)
+    client = get_vod_client()
+    try:
+        r = await client.get(target_url, headers=get_vod_headers(include_cookie=False))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Upstream HLS fetch failed: {exc}")
+
+    if r.status_code != 200:
+        raise HTTPException(status_code=r.status_code, detail=f"Upstream HLS returned {r.status_code}")
+
+    rewritten = rewrite_m3u8(r.text, str(r.url), proxy_base)
+    return Response(
+        content=rewritten,
+        media_type="application/vnd.apple.mpegurl",
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "*",
+            "Cache-Control": "private, max-age=300",
+        },
+    )
+
+
+@film4k_router.get("/vod/seg")
+@film4k_router.get("/vod/seg.mp4")
+@film4k_router.get("/vod/seg.m4s")
+@film4k_router.get("/film4k/vod/seg")
+@film4k_router.get("/film4k/vod/seg.mp4")
+@film4k_router.get("/film4k/vod/seg.m4s")
+@film4k_router.get("/{api_key}/film4k/vod/seg")
+@film4k_router.get("/{api_key}/film4k/vod/seg.mp4")
+@film4k_router.get("/{api_key}/film4k/vod/seg.m4s")
+async def vod_seg_proxy(u: str = "", s: str = "", api_key: str = ""):
+    """Stream an upstream Film4k.pl segment while stripping its PNG/APNG wrapper on the fly."""
+    target_url = _validate_proxy_target(u, s, require_film4k_host_if_unsigned=True)
+    client = get_vod_client()
+    headers = get_vod_headers(include_cookie=False)
+
+    req = client.build_request("GET", target_url, headers=headers)
+    try:
+        resp = await client.send(req, stream=True)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Upstream segment fetch failed: {exc}")
+
+    if resp.status_code != 200:
+        status_code = resp.status_code
+        await resp.aclose()
+        raise HTTPException(status_code=status_code, detail=f"Upstream segment returned {status_code}")
+
+    path_lower = urllib.parse.urlparse(target_url).path.lower()
+    media_type = "video/mp2t" if path_lower.endswith(".ts") else "video/mp4"
+
+    async def _stream_unwrapped():
+        unwrapper = PngStreamUnwrapper()
+        try:
+            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                out = unwrapper.push(chunk)
+                if out:
+                    yield out
+            tail = unwrapper.flush()
+            if tail:
+                yield tail
+        except (asyncio.CancelledError, GeneratorExit):
+            pass
+        finally:
+            await resp.aclose()
+
+    return StreamingResponse(
+        _stream_unwrapped(),
+        media_type=media_type,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "*",
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
+
+
+@film4k_router.get("/vod/sub")
+@film4k_router.get("/vod/sub.vtt")
+@film4k_router.get("/film4k/vod/sub")
+@film4k_router.get("/film4k/vod/sub.vtt")
+@film4k_router.get("/{api_key}/film4k/vod/sub")
+@film4k_router.get("/{api_key}/film4k/vod/sub.vtt")
+async def vod_sub_proxy(u: str = "", s: str = "", api_key: str = ""):
+    """Proxy plain WebVTT subtitle files from Film4k.pl with CORS headers."""
+    target_url = _validate_proxy_target(u, s, require_film4k_host_if_unsigned=True)
+    client = get_vod_client()
+    try:
+        r = await client.get(target_url, headers=get_vod_headers(include_cookie=False))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Upstream subtitle fetch failed: {exc}")
+
+    if r.status_code != 200:
+        raise HTTPException(status_code=r.status_code, detail=f"Upstream subtitle returned {r.status_code}")
+
+    return Response(
+        content=r.content,
+        media_type="text/vtt; charset=utf-8",
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "*",
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
+
+
+async def _serve_permalink_playlist(
+    request: Request,
+    slug: str,
+    season: Optional[int],
+    episode: Optional[int],
+    server: int,
+    api_key: str,
+) -> Response:
+    watch = await fetch_vod_watch(slug)
+    if not watch:
+        raise HTTPException(status_code=404, detail="Film4k title not found")
+
+    proxy_base = _get_film4k_proxy_base(request, api_key)
+    built = build_title_links(watch, proxy_base=proxy_base)
+    candidates = built.get("videos") or []
+    if season is not None and episode is not None:
+        candidates = [
+            v for v in candidates
+            if v.get("season") == season and v.get("episode") == episode
+        ]
+    if not candidates:
+        raise HTTPException(status_code=404, detail="No stream found for this title/episode")
+
+    idx = max(0, min(int(server or 0), len(candidates) - 1))
+    raw_url = candidates[idx].get("raw_url") or ""
+    if not raw_url or not is_allowed_film4k_host(raw_url):
+        raise HTTPException(status_code=404, detail="Invalid upstream HLS URL")
+
+    client = get_vod_client()
+    try:
+        r = await client.get(raw_url, headers=get_vod_headers(include_cookie=False))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Upstream master playlist fetch failed: {exc}")
+
+    if r.status_code != 200:
+        raise HTTPException(status_code=r.status_code, detail=f"Upstream master playlist returned {r.status_code}")
+
+    rewritten = rewrite_m3u8(r.text, str(r.url), proxy_base)
+    return Response(
+        content=rewritten,
+        media_type="application/vnd.apple.mpegurl",
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "*",
+            "Cache-Control": "private, max-age=120",
+        },
+    )
+
+
+@film4k_router.get("/vod/play/{slug}/s{season}e{episode}.m3u8")
+@film4k_router.get("/film4k/vod/play/{slug}/s{season}e{episode}.m3u8")
+@film4k_router.get("/{api_key}/film4k/vod/play/{slug}/s{season}e{episode}.m3u8")
+async def vod_play_episode(
+    request: Request,
+    slug: str,
+    season: int,
+    episode: int,
+    server: int = 0,
+    api_key: str = "",
+):
+    """Permalink HLS endpoint for a Film4k.pl series episode."""
+    return await _serve_permalink_playlist(request, slug, season, episode, server, api_key)
+
+
+@film4k_router.get("/vod/play/{slug}.m3u8")
+@film4k_router.get("/film4k/vod/play/{slug}.m3u8")
+@film4k_router.get("/{api_key}/film4k/vod/play/{slug}.m3u8")
+async def vod_play_movie(
+    request: Request,
+    slug: str,
+    server: int = 0,
+    api_key: str = "",
+):
+    """Permalink HLS endpoint for a Film4k.pl movie."""
+    return await _serve_permalink_playlist(request, slug, None, None, server, api_key)
+
+
+# ==================================================================
+# Film4k.pl VOD Extraction, Crawl & Export APIs
+# ==================================================================
+@film4k_router.get("/vod/genres")
+@film4k_router.get("/film4k/vod/genres")
+async def vod_genres_api():
+    genres = await fetch_vod_genres()
+    return JSONResponse({"genres": genres})
+
+
+@film4k_router.get("/vod/browse")
+@film4k_router.get("/film4k/vod/browse")
+async def vod_browse_api(
+    page: int = 1,
+    type: str = "",
+    genre: str = "",
+    q: str = "",
+):
+    data = await fetch_vod_home(
+        page=page,
+        media_type=normalize_media_type(type),
+        genre=genre,
+        query=q,
+    )
+    items = []
+    for it in data.get("list") or []:
+        slug = str(it.get("slug") or "").strip()
+        if not slug:
+            continue
+        items.append({
+            "slug": slug,
+            "title": pick_locale_value(it.get("title"), "vi") or pick_locale_value(it.get("title"), "en") or slug,
+            "title_en": pick_locale_value(it.get("title"), "en"),
+            "media_type": normalize_media_type(it.get("mediaType")) or "movie",
+            "year": it.get("year"),
+            "max_res": str(it.get("maxRes") or ""),
+            "vi_dub": bool(it.get("viDub")),
+            "vi_subs": bool(it.get("viSubs")),
+            "score": it.get("score"),
+            "poster": pick_locale_value(it.get("poster"), "vi"),
+        })
+    return JSONResponse({
+        "page": data.get("page", page),
+        "total": data.get("total", 0),
+        "more": data.get("more", False),
+        "items": items,
+    })
+
+
+@film4k_router.get("/vod/extract")
+@film4k_router.get("/film4k/vod/extract")
+async def vod_extract_api(request: Request, target: str = "", api_key: str = ""):
+    slug = extract_slug_from_input(target)
+    if not slug:
+        raise HTTPException(status_code=400, detail="Missing or invalid Film4k.pl URL or slug")
+    watch = await fetch_vod_watch(slug, use_cache=False)
+    if not watch:
+        raise HTTPException(status_code=404, detail=f"Title not found on {get_film4k_vod_base_url()}: {slug}")
+    proxy_base = _get_film4k_proxy_base(request, api_key)
+    built = build_title_links(watch, proxy_base=proxy_base)
+    return JSONResponse(built)
+
+
+@film4k_router.post("/vod/crawl/start")
+@film4k_router.post("/film4k/vod/crawl/start")
+async def vod_crawl_start_api(request: Request, api_key: str = ""):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    proxy_base = _get_film4k_proxy_base(request, api_key)
+    res = await crawl_manager.start(
+        media_type=str(body.get("media_type") or "all"),
+        genre=str(body.get("genre") or ""),
+        query=str(body.get("query") or ""),
+        page_from=int(body.get("page_from") or 1),
+        page_to=int(body.get("page_to") or 0),
+        max_titles=int(body.get("max_titles") or 0),
+        concurrency=int(body.get("concurrency") or 8),
+        include_adult=bool(body.get("include_adult", False)),
+        proxy_base=proxy_base,
+    )
+    return JSONResponse(res)
+
+
+@film4k_router.post("/vod/crawl/stop")
+@film4k_router.post("/film4k/vod/crawl/stop")
+async def vod_crawl_stop_api():
+    status = await crawl_manager.stop()
+    return JSONResponse(status)
+
+
+@film4k_router.get("/vod/crawl/status")
+@film4k_router.get("/film4k/vod/crawl/status")
+async def vod_crawl_status_api():
+    return JSONResponse(crawl_manager.get_status())
+
+
+@film4k_router.get("/vod/crawl/results")
+@film4k_router.get("/film4k/vod/crawl/results")
+async def vod_crawl_results_api(
+    request: Request,
+    offset: int = 0,
+    limit: int = 100,
+    q: str = "",
+    type: str = "",
+    api_key: str = "",
+):
+    proxy_base = _get_film4k_proxy_base(request, api_key)
+    return JSONResponse(
+        crawl_manager.get_results(
+            offset=offset,
+            limit=limit,
+            query=q,
+            media_type=type,
+            proxy_base=proxy_base,
+        )
+    )
+
+
+@film4k_router.get("/vod/export")
+@film4k_router.get("/film4k/vod/export")
+async def vod_export_api(
+    request: Request,
+    format: str = "json",
+    mode: str = "playable",
+    with_title: int = 0,
+    api_key: str = "",
+):
+    crawl_manager._ensure_loaded()
+    proxy_base = _get_film4k_proxy_base(request, api_key)
+    fmt = (format or "json").strip().lower()
+    clean_mode = (mode or "playable").strip().lower()
+    if clean_mode not in ("playable", "permalink", "raw"):
+        clean_mode = "playable"
+
+    titles = crawl_manager.titles
+    if fmt == "m3u":
+        content = export_m3u(titles, proxy_base=proxy_base, mode=clean_mode)
+        return Response(
+            content=content,
+            media_type="application/vnd.apple.mpegurl; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="film4k_pl_{clean_mode}.m3u"',
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+    if fmt == "txt":
+        content = export_txt(titles, proxy_base=proxy_base, mode=clean_mode, with_title=bool(with_title))
+        return Response(
+            content=content,
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="film4k_pl_{clean_mode}.txt"',
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+    if fmt == "ndjson":
+        content = export_ndjson(titles, proxy_base=proxy_base)
+        return Response(
+            content=content,
+            media_type="application/x-ndjson; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="film4k_pl_videos.ndjson"',
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+    payload = export_json_payload(titles, proxy_base=proxy_base)
+    return Response(
+        content=json.dumps(payload, ensure_ascii=False, indent=2),
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="film4k_pl_videos.json"',
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
+# ==================================================================
+# Dedicated Web UI: Film4k.pl All-Video Link Extractor (/film4k/videos)
+# ==================================================================
+@film4k_router.get("/videos", response_class=HTMLResponse)
+@film4k_router.get("/extractor", response_class=HTMLResponse)
+@film4k_router.get("/film4k/videos", response_class=HTMLResponse)
+@film4k_router.get("/film4k/extractor", response_class=HTMLResponse)
+async def film4k_videos_ui():
+    base_url = get_film4k_base_url()
+    html = f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Film4k.pl Video Link Extractor — Lấy Toàn Bộ Link Phim & Series</title>
+  <link rel="icon" href="{base_url}/favicon-32.png">
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+  <style>
+    :root {{
+      --bg: #07080c;
+      --panel: #0e111a;
+      --panel-2: #151a27;
+      --primary: #3b82f6;
+      --accent: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --border: rgba(255, 255, 255, 0.08);
+      --radius: 12px;
+    }}
+    * {{ margin: 0; padding: 0; box-sizing: border-box; font-family: 'Plus Jakarta Sans', sans-serif; }}
+    body {{ background: var(--bg); color: var(--text); min-height: 100vh; }}
+    header {{
+      position: sticky; top: 0; z-index: 50; height: 62px; padding: 0 22px;
+      background: rgba(14, 17, 26, 0.94); backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }}
+    .brand {{ display: flex; align-items: center; gap: 10px; color: #fff; text-decoration: none; font-weight: 800; font-size: 1.05rem; }}
+    .brand img {{ width: 28px; height: 28px; border-radius: 6px; }}
+    .badge {{ background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); font-size: 0.7rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; }}
+    .nav-links {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+    .btn {{
+      border: 1px solid transparent; border-radius: 9px; padding: 8px 14px; font-size: 0.84rem;
+      font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 7px;
+      text-decoration: none; transition: 0.15s ease; color: #fff; background: var(--panel-2);
+    }}
+    .btn:hover {{ filter: brightness(1.12); }}
+    .btn:disabled {{ opacity: 0.45; cursor: not-allowed; }}
+    .btn-primary {{ background: var(--primary); }}
+    .btn-accent {{ background: var(--accent); }}
+    .btn-danger {{ background: var(--danger); }}
+    .btn-outline {{ background: transparent; border-color: var(--border); color: var(--text); }}
+    .btn-sm {{ padding: 5px 10px; font-size: 0.76rem; border-radius: 7px; }}
+    main {{ max-width: 1380px; margin: 0 auto; padding: 22px 20px 60px; }}
+    .note {{
+      background: rgba(59, 130, 246, 0.1); border: 1px solid rgba(59, 130, 246, 0.28);
+      border-radius: var(--radius); padding: 12px 16px; font-size: 0.84rem; color: #cbd5e1;
+      margin-bottom: 18px; line-height: 1.5;
+    }}
+    .tabs {{ display: flex; gap: 8px; margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 12px; }}
+    .tab {{ background: var(--panel); border: 1px solid var(--border); color: var(--muted); padding: 9px 18px; border-radius: 10px; font-weight: 700; cursor: pointer; font-size: 0.88rem; }}
+    .tab.active {{ background: var(--primary); border-color: var(--primary); color: #fff; }}
+    .card {{ background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; margin-bottom: 18px; }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }}
+    label {{ display: block; font-size: 0.76rem; color: var(--muted); margin-bottom: 5px; font-weight: 600; }}
+    input, select {{
+      width: 100%; background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+      border-radius: 8px; padding: 9px 11px; font-size: 0.85rem; outline: none;
+    }}
+    input:focus, select:focus {{ border-color: var(--primary); }}
+    .actions {{ display: flex; flex-wrap: wrap; gap: 9px; margin-top: 14px; align-items: center; }}
+    .progress-wrap {{ background: #0a0d14; border: 1px solid var(--border); border-radius: 10px; height: 14px; overflow: hidden; margin: 12px 0 8px; }}
+    .progress-bar {{ height: 100%; width: 0%; background: linear-gradient(90deg, #3b82f6, #10b981); transition: width 0.35s ease; }}
+    .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-top: 12px; }}
+    .stat {{ background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }}
+    .stat .k {{ font-size: 0.72rem; color: var(--muted); }}
+    .stat .v {{ font-size: 1.2rem; font-weight: 800; margin-top: 2px; }}
+    .table-wrap {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; margin-top: 12px; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 0.82rem; }}
+    th, td {{ padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }}
+    th {{ background: var(--panel-2); color: var(--muted); font-weight: 700; white-space: nowrap; }}
+    tr:hover td {{ background: rgba(255, 255, 255, 0.025); }}
+    .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.74rem; color: #93c5fd; word-break: break-all; max-width: 360px; }}
+    .pill {{ display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.69rem; font-weight: 700; background: rgba(255,255,255,0.08); margin-right: 4px; }}
+    .pill-4k {{ background: rgba(245, 158, 11, 0.2); color: #fbbf24; }}
+    .pill-ok {{ background: rgba(16, 185, 129, 0.2); color: #34d399; }}
+    .hidden {{ display: none !important; }}
+    .search-results {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-top: 14px; }}
+    .movie-card {{ background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; cursor: pointer; transition: 0.15s; }}
+    .movie-card:hover {{ border-color: var(--primary); transform: translateY(-2px); }}
+    .movie-card img {{ width: 100%; aspect-ratio: 2/3; object-fit: cover; background: #000; display: block; }}
+    .movie-card .info {{ padding: 8px 10px; }}
+    .movie-card .title {{ font-size: 0.82rem; font-weight: 700; line-height: 1.3; }}
+    .movie-card .sub {{ font-size: 0.72rem; color: var(--muted); margin-top: 3px; }}
+    .modal {{
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.82); backdrop-filter: blur(6px);
+      display: flex; align-items: center; justify-content: center; z-index: 200; padding: 20px;
+    }}
+    .modal-box {{ background: var(--panel); border: 1px solid var(--border); border-radius: 14px; width: 100%; max-width: 960px; overflow: hidden; }}
+    .modal-head {{ display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); }}
+    video {{ width: 100%; max-height: 70vh; background: #000; display: block; }}
+    .toast {{
+      position: fixed; bottom: 20px; right: 20px; background: #10b981; color: #052e16; font-weight: 700;
+      padding: 10px 16px; border-radius: 10px; z-index: 300; font-size: 0.84rem;
+    }}
+  </style>
+</head>
+<body>
+  <header>
+    <a href="/dashboard" class="brand">
+      <img src="{base_url}/favicon-32.png" alt="Film4k">
+      <span>Film4k.pl Extractor</span>
+      <span class="badge">5,200+ VOD • APNG PROXY</span>
+    </a>
+    <div class="nav-links">
+      <a href="/film4k/tv" class="btn btn-outline"><i class="fa-solid fa-tv"></i> Live TV</a>
+      <a href="/film4k/manifest.json" class="btn btn-outline" target="_blank"><i class="fa-solid fa-plug"></i> Stremio Manifest</a>
+      <a href="/dashboard" class="btn btn-primary"><i class="fa-solid fa-gauge-high"></i> Dashboard</a>
+    </div>
+  </header>
+
+  <main>
+    <div class="note">
+      <i class="fa-solid fa-circle-info" style="color:#60a5fa;"></i>
+      Các phân đoạn video của <b>film4k.pl</b> được bọc trong gói <b>PNG/APNG</b> nên link gốc không phát trực tiếp được trên VLC/Stremio/ffmpeg.
+      Công cụ này cung cấp cả <b>Link Playable Proxy</b> (tự động gỡ vỏ APNG theo thời gian thực), <b>Link Permalink M3U8</b> và <b>Link Gốc</b>.
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" id="tab-crawl-btn" onclick="switchTab('crawl')">
+        <i class="fa-solid fa-database"></i> Lấy toàn bộ link trang Film4k.pl
+      </button>
+      <button class="tab" id="tab-quick-btn" onclick="switchTab('quick')">
+        <i class="fa-solid fa-bolt"></i> Lấy link nhanh theo URL / Tìm kiếm
+      </button>
+    </div>
+
+    <!-- TAB 1: FULL SITE CRAWL -->
+    <section id="tab-crawl">
+      <div class="card">
+        <div class="grid">
+          <div>
+            <label>Loại nội dung</label>
+            <select id="c-type">
+              <option value="all">Tất cả (Phim lẻ + Phim bộ)</option>
+              <option value="movie">Chỉ Phim lẻ (Movie)</option>
+              <option value="tv">Chỉ Phim bộ (Series)</option>
+            </select>
+          </div>
+          <div>
+            <label>Thể loại</label>
+            <select id="c-genre">
+              <option value="">Tất cả thể loại</option>
+            </select>
+          </div>
+          <div>
+            <label>Từ khóa (tùy chọn)</label>
+            <input id="c-query" placeholder="VD: avatar, batman...">
+          </div>
+          <div>
+            <label>Từ trang</label>
+            <input id="c-from" type="number" min="1" value="1">
+          </div>
+          <div>
+            <label>Đến trang (0 = toàn bộ)</label>
+            <input id="c-to" type="number" min="0" value="0">
+          </div>
+          <div>
+            <label>Giới hạn số phim (0 = không giới hạn)</label>
+            <input id="c-max" type="number" min="0" value="0">
+          </div>
+          <div>
+            <label>Số luồng đồng thời (1-16)</label>
+            <input id="c-conc" type="number" min="1" max="16" value="8">
+          </div>
+          <div style="display:flex;align-items:flex-end;padding-bottom:8px;">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0;">
+              <input id="c-adult" type="checkbox" style="width:auto;">
+              <span>Gồm mục 18+ (cần cookie)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button class="btn btn-accent" id="btn-start" onclick="startCrawl()">
+            <i class="fa-solid fa-play"></i> Bắt đầu quét
+          </button>
+          <button class="btn btn-danger" id="btn-stop" onclick="stopCrawl()" disabled>
+            <i class="fa-solid fa-stop"></i> Dừng
+          </button>
+          <span id="c-phase" style="font-size:0.84rem;color:var(--muted);margin-left:6px;">Sẵn sàng</span>
+        </div>
+
+        <div class="progress-wrap"><div class="progress-bar" id="c-bar"></div></div>
+
+        <div class="stats">
+          <div class="stat"><div class="k">Trạng thái</div><div class="v" id="s-state">idle</div></div>
+          <div class="stat"><div class="k">Trang đang quét</div><div class="v" id="s-page">0</div></div>
+          <div class="stat"><div class="k">Phim đã thấy</div><div class="v" id="s-listed">0</div></div>
+          <div class="stat"><div class="k">Phim đã bóc tách</div><div class="v" id="s-resolved">0</div></div>
+          <div class="stat"><div class="k">Tổng link video</div><div class="v" id="s-videos" style="color:#34d399;">0</div></div>
+          <div class="stat"><div class="k">Lỗi / Thời gian</div><div class="v" id="s-fail">0 / 0s</div></div>
+        </div>
+
+        <div class="actions" style="border-top:1px solid var(--border);padding-top:14px;">
+          <a class="btn btn-primary btn-sm" href="/film4k/vod/export?format=json&mode=playable"><i class="fa-solid fa-file-code"></i> Tải JSON</a>
+          <a class="btn btn-primary btn-sm" href="/film4k/vod/export?format=ndjson&mode=playable"><i class="fa-solid fa-bars-staggered"></i> Tải NDJSON</a>
+          <a class="btn btn-accent btn-sm" href="/film4k/vod/export?format=m3u&mode=permalink"><i class="fa-solid fa-list"></i> M3U (Permalink VLC/IPTV)</a>
+          <a class="btn btn-accent btn-sm" href="/film4k/vod/export?format=m3u&mode=playable"><i class="fa-solid fa-list-check"></i> M3U (Playable Proxy)</a>
+          <a class="btn btn-outline btn-sm" href="/film4k/vod/export?format=txt&mode=playable"><i class="fa-solid fa-file-lines"></i> TXT Playable</a>
+          <a class="btn btn-outline btn-sm" href="/film4k/vod/export?format=txt&mode=permalink"><i class="fa-solid fa-link"></i> TXT Permalink</a>
+          <a class="btn btn-outline btn-sm" href="/film4k/vod/export?format=txt&mode=raw"><i class="fa-solid fa-globe"></i> TXT Link Gốc</a>
+          <a class="btn btn-outline btn-sm" href="/film4k/vod/export?format=txt&mode=playable&with_title=1"><i class="fa-solid fa-table-columns"></i> TXT Kèm Tên</a>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
+          <h3 style="font-size:0.96rem;">Danh sách link đã bóc tách (<span id="r-count">0</span>)</h3>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <input id="r-q" placeholder="Lọc tên phim / slug / thể loại..." style="width:240px;" onkeydown="if(event.key==='Enter')loadResults(0)">
+            <select id="r-type" style="width:140px;" onchange="loadResults(0)">
+              <option value="">Tất cả</option>
+              <option value="movie">Phim lẻ</option>
+              <option value="tv">Phim bộ</option>
+            </select>
+            <button class="btn btn-primary btn-sm" onclick="loadResults(0)"><i class="fa-solid fa-search"></i> Lọc</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Phim</th>
+                <th>Tập / Server</th>
+                <th>Chất lượng</th>
+                <th>Playable Proxy URL</th>
+                <th>Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="r-body">
+              <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:24px;">Chưa có dữ liệu. Nhấn <b>Bắt đầu quét</b> ở trên.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="actions" style="justify-content:space-between;">
+          <button class="btn btn-outline btn-sm" id="p-prev" onclick="loadResults(Math.max(0, rOffset - 100))"><i class="fa-solid fa-chevron-left"></i> Trang trước</button>
+          <span id="p-info" style="font-size:0.8rem;color:var(--muted);"></span>
+          <button class="btn btn-outline btn-sm" id="p-next" onclick="loadResults(rOffset + 100)">Trang sau <i class="fa-solid fa-chevron-right"></i></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: QUICK EXTRACT / SEARCH -->
+    <section id="tab-quick" class="hidden">
+      <div class="card">
+        <div class="grid" style="grid-template-columns: 1fr auto;">
+          <div>
+            <label>Dán URL film4k.pl (/watch/..., /movie/...) hoặc slug</label>
+            <input id="q-target" placeholder="https://film4k.pl/watch/titans" onkeydown="if(event.key==='Enter')quickExtract()">
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="btn btn-accent" onclick="quickExtract()"><i class="fa-solid fa-wand-magic-sparkles"></i> Lấy link ngay</button>
+          </div>
+        </div>
+        <div class="grid" style="grid-template-columns: 1fr auto; margin-top:14px;">
+          <div>
+            <label>Hoặc tìm kiếm theo tên phim / series trên Film4k.pl</label>
+            <input id="q-search" placeholder="VD: avatar, titans, dao cua dan ngu cu..." onkeydown="if(event.key==='Enter')quickSearch()">
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="btn btn-primary" onclick="quickSearch()"><i class="fa-solid fa-search"></i> Tìm phim</button>
+          </div>
+        </div>
+        <div id="q-results" class="search-results"></div>
+      </div>
+
+      <div class="card hidden" id="q-detail">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+          <div>
+            <h3 id="qd-title" style="font-size:1.1rem;"></h3>
+            <p id="qd-meta" style="font-size:0.8rem;color:var(--muted);margin-top:4px;"></p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-accent btn-sm" onclick="copyQuickAll('playable')"><i class="fa-solid fa-copy"></i> Copy All Playable</button>
+            <button class="btn btn-outline btn-sm" onclick="copyQuickAll('permalink')"><i class="fa-solid fa-link"></i> Copy All Permalink</button>
+            <button class="btn btn-outline btn-sm" onclick="copyQuickAll('raw')"><i class="fa-solid fa-globe"></i> Copy All Raw</button>
+            <button class="btn btn-primary btn-sm" onclick="downloadQuickM3u()"><i class="fa-solid fa-download"></i> Xuất M3U</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tập / Server</th>
+                <th>Playable Proxy URL</th>
+                <th>Permalink / Raw</th>
+                <th>Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="qd-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="player-modal" class="modal hidden" onclick="if(event.target===this)closePlayer()">
+    <div class="modal-box">
+      <div class="modal-head">
+        <strong id="pm-title" style="font-size:0.92rem;">Test Player</strong>
+        <button class="btn btn-danger btn-sm" onclick="closePlayer()"><i class="fa-solid fa-xmark"></i> Đóng</button>
+      </div>
+      <video id="pm-video" controls autoplay playsinline></video>
+    </div>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    let rOffset = 0;
+    let pollTimer = null;
+    let hlsInstance = null;
+    let quickData = null;
+
+    function toast(msg) {{
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.add('hidden'), 2000);
+    }}
+
+    function esc(s) {{
+      return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+    }}
+
+    function copyText(txt, label) {{
+      navigator.clipboard.writeText(txt).then(() => toast(label || 'Đã copy!')).catch(() => {{
+        const ta = document.createElement('textarea');
+        ta.value = txt; document.body.appendChild(ta); ta.select();
+        document.execCommand('copy'); ta.remove();
+        toast(label || 'Đã copy!');
+      }});
+    }}
+
+    function switchTab(name) {{
+      document.getElementById('tab-crawl').classList.toggle('hidden', name !== 'crawl');
+      document.getElementById('tab-quick').classList.toggle('hidden', name !== 'quick');
+      document.getElementById('tab-crawl-btn').classList.toggle('active', name === 'crawl');
+      document.getElementById('tab-quick-btn').classList.toggle('active', name === 'quick');
+    }}
+
+    function playUrl(url, title) {{
+      const modal = document.getElementById('player-modal');
+      const video = document.getElementById('pm-video');
+      document.getElementById('pm-title').textContent = title || 'Test Player';
+      modal.classList.remove('hidden');
+      if (hlsInstance) {{ hlsInstance.destroy(); hlsInstance = null; }}
+      if (window.Hls && Hls.isSupported()) {{
+        hlsInstance = new Hls({{ enableWorker: true, maxBufferLength: 30 }});
+        hlsInstance.loadSource(url);
+        hlsInstance.attachMedia(video);
+        hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {{}}));
+      }} else {{
+        video.src = url;
+        video.play().catch(() => {{}});
+      }}
+    }}
+
+    function closePlayer() {{
+      const modal = document.getElementById('player-modal');
+      const video = document.getElementById('pm-video');
+      video.pause();
+      if (hlsInstance) {{ hlsInstance.destroy(); hlsInstance = null; }}
+      video.removeAttribute('src');
+      video.load();
+      modal.classList.add('hidden');
+    }}
+
+    async function loadGenres() {{
+      try {{
+        const r = await fetch('/film4k/vod/genres');
+        const d = await r.json();
+        const sel = document.getElementById('c-genre');
+        (d.genres || []).forEach(g => {{
+          const opt = document.createElement('option');
+          opt.value = g.name;
+          opt.textContent = `${{g.name}} (${{g.count}})`;
+          sel.appendChild(opt);
+        }});
+      }} catch (e) {{}}
+    }}
+
+    async function startCrawl() {{
+      const body = {{
+        media_type: document.getElementById('c-type').value,
+        genre: document.getElementById('c-genre').value,
+        query: document.getElementById('c-query').value.trim(),
+        page_from: parseInt(document.getElementById('c-from').value || '1', 10),
+        page_to: parseInt(document.getElementById('c-to').value || '0', 10),
+        max_titles: parseInt(document.getElementById('c-max').value || '0', 10),
+        concurrency: parseInt(document.getElementById('c-conc').value || '8', 10),
+        include_adult: document.getElementById('c-adult').checked,
+      }};
+      const r = await fetch('/film4k/vod/crawl/start', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(body),
+      }});
+      const d = await r.json();
+      updateStatusUI(d.status || d);
+      ensurePolling();
+    }}
+
+    async function stopCrawl() {{
+      const r = await fetch('/film4k/vod/crawl/stop', {{ method: 'POST' }});
+      updateStatusUI(await r.json());
+      loadResults(0);
+    }}
+
+    function updateStatusUI(st) {{
+      document.getElementById('s-state').textContent = st.state || 'idle';
+      document.getElementById('s-page').textContent = st.current_page || 0;
+      document.getElementById('s-listed').textContent = st.total_listed || 0;
+      document.getElementById('s-resolved').textContent = st.resolved_titles || 0;
+      document.getElementById('s-videos').textContent = st.total_videos || 0;
+      document.getElementById('s-fail').textContent = `${{st.failed_titles || 0}} / ${{st.elapsed_sec || 0}}s`;
+      document.getElementById('c-phase').textContent = st.phase_message || '';
+      document.getElementById('btn-start').disabled = !!st.running;
+      document.getElementById('btn-stop').disabled = !st.running;
+      let pct = 0;
+      if (st.state === 'completed') pct = 100;
+      else if (st.state === 'resolving' && st.total_listed > 0) pct = Math.min(99, Math.round(((st.resolved_titles + st.failed_titles) / st.total_listed) * 100));
+      else if (st.state === 'listing' && st.total_reported > 0) pct = Math.min(40, Math.round((st.total_listed / st.total_reported) * 40));
+      document.getElementById('c-bar').style.width = pct + '%';
+    }}
+
+    function ensurePolling() {{
+      if (pollTimer) return;
+      pollTimer = setInterval(async () => {{
+        try {{
+          const r = await fetch('/film4k/vod/crawl/status');
+          const st = await r.json();
+          updateStatusUI(st);
+          if (!st.running) {{
+            clearInterval(pollTimer);
+            pollTimer = null;
+            loadResults(0);
+          }} else if ((st.resolved_titles || 0) > 0 && st.resolved_titles % 10 === 0) {{
+            loadResults(rOffset);
+          }}
+        }} catch (e) {{}}
+      }}, 1500);
+    }}
+
+    async function loadResults(offset) {{
+      rOffset = Math.max(0, offset || 0);
+      const q = document.getElementById('r-q').value.trim();
+      const t = document.getElementById('r-type').value;
+      const r = await fetch(`/film4k/vod/crawl/results?offset=${{rOffset}}&limit=100&q=${{encodeURIComponent(q)}}&type=${{encodeURIComponent(t)}}`);
+      const d = await r.json();
+      document.getElementById('r-count').textContent = `${{d.total_videos}} video / ${{d.total_titles}} phim`;
+      const tbody = document.getElementById('r-body');
+      const items = d.items || [];
+      if (!items.length) {{
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:24px;">Không có kết quả nào.</td></tr>';
+      }} else {{
+        tbody.innerHTML = items.map(v => {{
+          const ep = (v.season != null && v.episode != null) ? `S${{String(v.season).padStart(2,'0')}}E${{String(v.episode).padStart(2,'0')}}` : 'Full';
+          const resCls = (v.max_res || '').toLowerCase().includes('4k') || (v.max_res || '').includes('2160') ? 'pill-4k' : 'pill-ok';
+          const safeTitle = esc(`${{v.title}} ${{ep}}`);
+          return `<tr>
+            <td><strong>${{esc(v.title)}}</strong><div style="font-size:0.72rem;color:var(--muted);">${{esc(v.slug)}} ${{v.year ? '• ' + esc(v.year) : ''}}</div></td>
+            <td><span class="pill">${{esc(ep)}}</span><div style="font-size:0.72rem;color:var(--muted);margin-top:3px;">${{esc(v.server)}}</div></td>
+            <td><span class="pill ${{resCls}}">${{esc(v.max_res || 'HD')}}</span>${{v.vi_dub ? '<span class="pill">LT</span>' : ''}}${{v.vi_subs ? '<span class="pill">VS</span>' : ''}}</td>
+            <td class="mono">${{esc(v.playable_url)}}</td>
+            <td style="white-space:nowrap;">
+              <button class="btn btn-accent btn-sm" onclick='playUrl(${{JSON.stringify(v.playable_url)}}, ${{JSON.stringify(v.title + " " + ep)}})'><i class="fa-solid fa-play"></i></button>
+              <button class="btn btn-primary btn-sm" onclick='copyText(${{JSON.stringify(v.playable_url)}}, "Đã copy Playable!")'>Proxy</button>
+              <button class="btn btn-outline btn-sm" onclick='copyText(${{JSON.stringify(v.permalink_url)}}, "Đã copy Permalink!")'>Perm</button>
+              <button class="btn btn-outline btn-sm" onclick='copyText(${{JSON.stringify(v.raw_url)}}, "Đã copy Raw!")'>Raw</button>
+            </td>
+          </tr>`;
+        }}).join('');
+      }}
+      document.getElementById('p-info').textContent = d.total_videos ? `Hiển thị ${{rOffset + 1}}–${{Math.min(rOffset + items.length, d.total_videos)}} / ${{d.total_videos}}` : '';
+      document.getElementById('p-prev').disabled = rOffset <= 0;
+      document.getElementById('p-next').disabled = (rOffset + 100) >= d.total_videos;
+    }}
+
+    async function quickSearch() {{
+      const q = document.getElementById('q-search').value.trim();
+      if (!q) return;
+      const box = document.getElementById('q-results');
+      box.innerHTML = '<p style="color:var(--muted);font-size:0.84rem;">Đang tìm kiếm...</p>';
+      const r = await fetch(`/film4k/vod/browse?page=1&q=${{encodeURIComponent(q)}}`);
+      const d = await r.json();
+      const items = d.items || [];
+      if (!items.length) {{
+        box.innerHTML = '<p style="color:var(--muted);font-size:0.84rem;">Không tìm thấy phim phù hợp.</p>';
+        return;
+      }}
+      box.innerHTML = items.map(it => `
+        <div class="movie-card" onclick='extractSlug(${{JSON.stringify(it.slug)}})'>
+          <img src="${{esc(it.poster)}}" alt="" loading="lazy">
+          <div class="info">
+            <div class="title">${{esc(it.title)}}</div>
+            <div class="sub">${{it.media_type === 'tv' ? 'Series' : 'Movie'}} • ${{esc(it.year || '')}} ${{esc(it.max_res || '')}}</div>
+          </div>
+        </div>
+      `).join('');
+    }}
+
+    async function quickExtract() {{
+      const target = document.getElementById('q-target').value.trim();
+      if (!target) return;
+      await extractSlug(target);
+    }}
+
+    async function extractSlug(target) {{
+      const r = await fetch(`/film4k/vod/extract?target=${{encodeURIComponent(target)}}`);
+      if (!r.ok) {{
+        toast('Không tìm thấy phim!');
+        return;
+      }}
+      quickData = await r.json();
+      document.getElementById('q-detail').classList.remove('hidden');
+      document.getElementById('qd-title').textContent = `${{quickData.title}} (${{quickData.year || ''}})`;
+      document.getElementById('qd-meta').textContent = `${{quickData.media_type === 'tv' ? 'Series' : 'Movie'}} • ${{quickData.video_count}} link video • ${{quickData.max_res || 'HD'}} • ${{(quickData.genres || []).join(', ')}}`;
+      const tbody = document.getElementById('qd-body');
+      tbody.innerHTML = (quickData.videos || []).map(v => {{
+        const ep = (v.season != null && v.episode != null) ? `S${{String(v.season).padStart(2,'0')}}E${{String(v.episode).padStart(2,'0')}} ${{v.episode_title || ''}}` : 'Full Movie';
+        return `<tr>
+          <td><strong>${{esc(ep)}}</strong><div style="font-size:0.72rem;color:var(--muted);">${{esc(v.server)}}</div></td>
+          <td class="mono">${{esc(v.playable_url)}}</td>
+          <td>
+            <div class="mono" style="color:#6ee7b7;">${{esc(v.permalink_url)}}</div>
+            <div class="mono" style="color:#9ca3af;margin-top:4px;">${{esc(v.raw_url)}}</div>
+          </td>
+          <td style="white-space:nowrap;">
+            <button class="btn btn-accent btn-sm" onclick='playUrl(${{JSON.stringify(v.playable_url)}}, ${{JSON.stringify(quickData.title + " " + ep)}})'><i class="fa-solid fa-play"></i></button>
+            <button class="btn btn-primary btn-sm" onclick='copyText(${{JSON.stringify(v.playable_url)}}, "Đã copy Playable!")'>Proxy</button>
+            <button class="btn btn-outline btn-sm" onclick='copyText(${{JSON.stringify(v.permalink_url)}}, "Đã copy Permalink!")'>Perm</button>
+            <button class="btn btn-outline btn-sm" onclick='copyText(${{JSON.stringify(v.raw_url)}}, "Đã copy Raw!")'>Raw</button>
+          </td>
+        </tr>`;
+      }}).join('');
+      document.getElementById('q-detail').scrollIntoView({{ behavior: 'smooth' }});
+    }}
+
+    function copyQuickAll(mode) {{
+      if (!quickData || !(quickData.videos || []).length) return;
+      const key = mode === 'raw' ? 'raw_url' : (mode === 'permalink' ? 'permalink_url' : 'playable_url');
+      const lines = quickData.videos.map(v => v[key]).filter(Boolean).join('\\n');
+      copyText(lines, `Đã copy ${{quickData.videos.length}} link (${{mode}})!`);
+    }}
+
+    function downloadQuickM3u() {{
+      if (!quickData || !(quickData.videos || []).length) return;
+      const lines = ['#EXTM3U'];
+      for (const v of quickData.videos) {{
+        const ep = (v.season != null && v.episode != null) ? ` S${{String(v.season).padStart(2,'0')}}E${{String(v.episode).padStart(2,'0')}}` : '';
+        lines.push(`#EXTINF:-1 tvg-logo="${{v.poster || ''}}",${{v.title}}${{ep}} [${{v.server}}]`);
+        lines.push(v.permalink_url || v.playable_url || v.raw_url);
+      }}
+      const blob = new Blob([lines.join('\\n') + '\\n'], {{ type: 'application/vnd.apple.mpegurl' }});
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${{quickData.slug || 'film4k'}}.m3u`;
+      a.click();
+    }}
+
+    // Init
+    loadGenres();
+    fetch('/film4k/vod/crawl/status').then(r => r.json()).then(st => {{
+      updateStatusUI(st);
+      if (st.running) ensurePolling();
+      loadResults(0);
+    }});
+  </script>
+</body>
+</html>
+"""
+    return HTMLResponse(content=html)

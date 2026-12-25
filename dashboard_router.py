@@ -919,23 +919,23 @@ async def api_system_addons(request: Request):
         },
         {
             "id": "film4k_tv",
-            "name": "Film4k Live TV & Thể Thao",
-            "tag": "200+ Kênh TV & Trực Tiếp",
-            "category": "Live TV & IPTV M3U",
+            "name": "Film4k.pl - Phim 4K, Series & Live TV",
+            "tag": "5,200+ Phim & 200+ TV",
+            "category": "4K VOD & Live TV",
             "icon": "fa-tv",
-            "badge": "200+ Kênh",
+            "badge": "5,200+ Phim",
             "badge_color": "emerald",
             "enabled": bool(getattr(Config, "ENABLE_SOURCE_FILM4K_TV", True)),
             "board_enabled": bool(getattr(Config, "ENABLE_BOARD_FILM4K_TV", True)),
-            "description": "Xem 200+ kênh truyền hình Việt Nam (VTV, HTV, K+, VTC, 63 đài địa phương), Kênh Quốc Tế & Sự kiện thể thao trực tiếp từ Film4k. Hỗ trợ Stremio Addon & M3U Playlist cho TiviMate / VLC.",
+            "description": "Film4k.pl (5,200+ Phim 4K, Series & 200+ Live TV). Tích hợp công cụ quét & xuất toàn bộ link video (JSON/M3U/TXT), proxy giải mã APNG HLS phát mượt trên Stremio/VLC và xem trực tiếp Live TV.",
             "manifests": {
                 "local": f"http://127.0.0.1:{port}/film4k/manifest.json",
                 "lan": f"http://{lan_ip}:{port}/film4k/manifest.json",
                 "public": f"{domain_url}/film4k/manifest.json"
             },
             "playlist_url": f"{domain_url}/film4k/playlist.m3u",
-            "player_url": f"{domain_url}/film4k/tv",
-            "routes": ["/film4k/manifest.json", "/film4k/catalog", "/film4k/stream", "/film4k/playlist.m3u", "/film4k/tv"]
+            "player_url": f"{domain_url}/film4k/videos",
+            "routes": ["/film4k/manifest.json", "/film4k/catalog", "/film4k/stream", "/film4k/videos", "/film4k/vod/extract", "/film4k/vod/export", "/film4k/playlist.m3u", "/film4k/tv"]
         },
         {
             "id": "ernax",
@@ -1274,9 +1274,11 @@ async def api_clear_cache():
 
     try:
         from film4k_router import _film4k_cache
+        from film4k_vod import clear_vod_cache
         f_count = len(_film4k_cache)
         _film4k_cache.clear()
-        cleared.append(f"Film4k Live TV Cache ({f_count} entries)")
+        v_count = clear_vod_cache()
+        cleared.append(f"Film4k Cache (TV: {f_count}, VOD: {v_count} entries)")
     except Exception:
         pass
 

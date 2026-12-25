@@ -85,7 +85,7 @@ class Config:
     FOURKHDHUB_BASE_URL = os.getenv("FOURKHDHUB_BASE_URL", "https://4khdhub.one").rstrip("/")
     HDTODAY_BASE_URL = os.getenv("HDTODAY_BASE_URL", "https://hdtoday.sc").rstrip("/")
     MOVIES2WATCH_BASE_URL = os.getenv("MOVIES2WATCH_BASE_URL", "https://movies2watch.vc").rstrip("/")
-    FILM4K_BASE_URL = os.getenv("FILM4K_BASE_URL", "https://film4k.net").rstrip("/")
+    FILM4K_BASE_URL = os.getenv("FILM4K_BASE_URL", "https://film4k.pl").rstrip("/")
     FILM4K_COOKIE = os.getenv("FILM4K_COOKIE", "session=eyJhbGciOiJIUzI1NiJ9.eyJlbWFpbCI6ImphbWlkMjA0QGdtYWlsLmNvbSIsIm5hbWUiOiJUaGkgVHJhbiIsImltYWdlIjoiaHR0cHM6Ly9saDMuZ29vZ2xldXNlcmNvbnRlbnQuY29tL2EvQUNnOG9jSV9HWURzQ3JHaFV4WUN1NVRkNWxka3laRHUxcm5TSUJQVGU0dkJKZUFaalhWYW95aUc9czk2LWMiLCJzdWIiOiI2YTg4NDYyOGQ5MmQwNmI3OTRjNjQ2NzUiLCJpYXQiOjE3ODczMTU3NTIsImV4cCI6MTc4OTkwNzc1Mn0.nNwoSi3H9HwNkYCYVTj4PhS0IVKoAdus4racY3pOMBo")
     TVRUN_BASE_URL = os.getenv("TVRUN_BASE_URL", "https://tvrun.online").rstrip("/")
 

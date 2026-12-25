@@ -162,6 +162,11 @@ async def tv_redirect():
     return RedirectResponse(url="/film4k/tv", status_code=302)
 
 
+@app.get("/film4k-videos", include_in_schema=False)
+async def film4k_videos_redirect():
+    return RedirectResponse(url="/film4k/videos", status_code=302)
+
+
 @app.get("/iptv-tv", include_in_schema=False)
 @app.get("/iptv-player", include_in_schema=False)
 async def iptv_redirect():
