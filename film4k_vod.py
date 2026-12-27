@@ -421,7 +421,7 @@ def extract_slug_from_input(raw: str) -> str:
         if "#" in path:
             path = path.split("#", 1)[0].strip("/")
 
-    for prefix in ("watch/", "movie/", "adult/", "api/watch/", "api/title/"):
+    for prefix in ("watch/", "movie/", "adult/", "download/", "api/watch/", "api/title/"):
         if path.lower().startswith(prefix):
             path = path[len(prefix) :]
             break
@@ -870,6 +870,495 @@ def export_json_payload(titles: List[Dict[str, Any]], proxy_base: str = "") -> D
 
 
 # ------------------------------------------------------------------
+# Authenticated Session, Quota & Download Link Extraction
+# ------------------------------------------------------------------
+_CAM_RE = re.compile(
+    r"\b(?:(?:19|20)\d{2}[._\- ]+(?:ts|tc|cam|hdts|hdcam|hdtc|camrip)\b|(?:ts|tc|cam|hdts|hdcam|hdtc|camrip)[._\- ]*\d{3,4}p\b)",
+    re.IGNORECASE,
+)
+_RES_RE = re.compile(r"(\d{3,4}p)", re.IGNORECASE)
+
+
+def normalize_film4k_cookie(raw: str) -> str:
+    """Normalize a raw Film4k session cookie string (`session=...`)."""
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if val.lower().startswith("cookie:"):
+        val = val[7:].strip()
+    if "=" not in val:
+        val = f"session={val}"
+    return val
+
+
+def _get_effective_cookie(cookie_override: str = "") -> str:
+    if cookie_override and cookie_override.strip():
+        return normalize_film4k_cookie(cookie_override)
+    raw = (getattr(Config, "FILM4K_COOKIE", "") or os.getenv("FILM4K_COOKIE", "")).strip()
+    return normalize_film4k_cookie(raw)
+
+
+def _fallback_update_env_file(updates: Dict[str, str]) -> None:
+    env_path = Path(__file__).resolve().parent / ".env"
+    if not env_path.exists():
+        env_path = Path(".env")
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines(keepends=True) if env_path.exists() else []
+        updated_keys = set()
+        new_lines: List[str] = []
+        for line in lines:
+            stripped = line.strip()
+            matched_key = None
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k = stripped.split("=", 1)[0].strip()
+                if k in updates:
+                    matched_key = k
+            if matched_key is not None:
+                new_lines.append(f"{matched_key}={updates[matched_key]}\n")
+                updated_keys.add(matched_key)
+            else:
+                new_lines.append(line)
+        for k, v in updates.items():
+            if k not in updated_keys:
+                if new_lines and not new_lines[-1].endswith("\n"):
+                    new_lines.append("\n")
+                new_lines.append(f"{k}={v}\n")
+        env_path.write_text("".join(new_lines), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Failed to persist FILM4K_COOKIE to .env: %s", exc)
+
+
+def save_film4k_cookie(raw_cookie: str) -> str:
+    """Normalize, activate in Config, clear VOD cache, and persist FILM4K_COOKIE to .env."""
+    normalized = normalize_film4k_cookie(raw_cookie)
+    Config.FILM4K_COOKIE = normalized
+    os.environ["FILM4K_COOKIE"] = normalized
+    clear_vod_cache()
+    try:
+        from dashboard_router import update_env_file
+
+        update_env_file({"FILM4K_COOKIE": normalized})
+    except Exception:
+        _fallback_update_env_file({"FILM4K_COOKIE": normalized})
+    return normalized
+
+
+def _extract_session_cookie_from_response(resp: httpx.Response) -> str:
+    """Extract `session=...` cookie value from httpx Response cookies or Set-Cookie headers."""
+    sess = resp.cookies.get("session")
+    if sess:
+        return f"session={sess.strip()}"
+    for header in resp.headers.get_list("set-cookie"):
+        match = re.search(r"(?:^|;\s*|,\s*)session=([^;,\s]+)", header)
+        if match:
+            return f"session={match.group(1).strip()}"
+    return ""
+
+
+def _auth_headers(cookie_override: str = "", json_body: bool = False) -> Dict[str, str]:
+    base = get_film4k_vod_base_url()
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Referer": f"{base}/",
+        "Origin": base,
+    }
+    cookie = _get_effective_cookie(cookie_override)
+    if cookie:
+        headers["Cookie"] = cookie
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def _format_file_size(size_val: Any) -> str:
+    if size_val is None:
+        return ""
+    if isinstance(size_val, str):
+        s = size_val.strip()
+        if not s:
+            return ""
+        try:
+            num = float(s)
+        except ValueError:
+            return s
+    else:
+        try:
+            num = float(size_val)
+        except (TypeError, ValueError):
+            return ""
+    if num <= 0:
+        return ""
+    if num >= 1e9:
+        return f"{num / 1e9:.2f} GB"
+    if num >= 1e6:
+        return f"{num / 1e6:.0f} MB"
+    if num >= 1e3:
+        return f"{num / 1e3:.0f} KB"
+    return f"{int(num)} B"
+
+
+def _extract_resolution(name: str) -> Tuple[str, bool]:
+    text = name or ""
+    is_cam = bool(_CAM_RE.search(text))
+    m = _RES_RE.search(text)
+    res_num = m.group(1) if m else ""
+    if is_cam:
+        return (f"CAM {res_num}" if res_num else "CAM"), True
+    return res_num, False
+
+
+def _extract_download_entries(obj: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw_list = obj.get("downloads")
+    if isinstance(raw_list, list) and raw_list:
+        return [d for d in raw_list if isinstance(d, dict)]
+    single = obj.get("download")
+    if isinstance(single, dict):
+        return [single]
+    return []
+
+
+async def fetch_vod_auth_status(cookie_override: str = "") -> Dict[str, Any]:
+    """Check current Film4k.pl login state and download quota (never exposes raw cookie)."""
+    base = get_film4k_vod_base_url()
+    headers = _auth_headers(cookie_override=cookie_override)
+    client = get_vod_client()
+    user: Optional[Dict[str, Any]] = None
+    quota: Optional[Dict[str, Any]] = None
+    try:
+        r = await client.get(f"{base}/api/auth/me", headers=headers)
+        if r.status_code == 200:
+            data = r.json() if r.content else {}
+            raw_user = data.get("user")
+            if isinstance(raw_user, dict):
+                user = {
+                    "email": raw_user.get("email"),
+                    "name": raw_user.get("name"),
+                    "admin": bool(raw_user.get("admin")),
+                    "premium": bool(raw_user.get("premium")),
+                    "noAds": bool(raw_user.get("noAds")),
+                    "directDownloads": bool(raw_user.get("directDownloads")),
+                }
+    except Exception as exc:
+        logger.warning("Film4k auth check failed: %s", exc)
+
+    if user:
+        try:
+            rq = await client.get(f"{base}/api/download/quota", headers=headers)
+            if rq.status_code == 200:
+                qdata = rq.json() if rq.content else {}
+                if isinstance(qdata, dict):
+                    quota = qdata
+        except Exception as exc:
+            logger.warning("Film4k quota check failed: %s", exc)
+
+    return {
+        "signed_in": user is not None,
+        "user": user,
+        "quota": quota,
+        "base_url": base,
+    }
+
+
+async def signin_film4k(email: str, password: str) -> Dict[str, Any]:
+    """Sign in to Film4k.pl via email/password and persist returned session cookie."""
+    clean_email = (email or "").strip()
+    if not clean_email or not password:
+        return {"ok": False, "status": 400, "error": "Vui lòng nhập email và mật khẩu."}
+
+    base = get_film4k_vod_base_url()
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Referer": f"{base}/",
+        "Origin": base,
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0), follow_redirects=True) as tmp:
+            r = await tmp.post(
+                f"{base}/api/auth/signin",
+                headers=headers,
+                json={"email": clean_email, "password": password},
+            )
+            body: Dict[str, Any] = {}
+            try:
+                body = r.json() if r.content else {}
+            except Exception:
+                body = {}
+            if r.status_code != 200:
+                err = str(body.get("error") or body.get("message") or f"HTTP {r.status_code}")
+                return {"ok": False, "status": r.status_code, "error": err}
+            sess_cookie = _extract_session_cookie_from_response(r)
+            if not sess_cookie:
+                return {"ok": False, "status": 500, "error": "Không nhận được session cookie từ Film4k.pl."}
+    except Exception as exc:
+        logger.warning("Film4k signin request failed: %s", exc)
+        return {"ok": False, "status": 502, "error": f"Lỗi kết nối tới {base}: {exc}"}
+
+    save_film4k_cookie(sess_cookie)
+    status = await fetch_vod_auth_status(cookie_override=sess_cookie)
+    return {"ok": True, **status}
+
+
+async def request_film4k_device_code() -> Dict[str, Any]:
+    """Request a 6-char device pairing code for https://film4k.pl/pair."""
+    base = get_film4k_vod_base_url()
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Referer": f"{base}/",
+        "Origin": base,
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0), follow_redirects=True) as tmp:
+            r = await tmp.post(f"{base}/api/auth/device/code", headers=headers, json={})
+            body = r.json() if r.content else {}
+            if r.status_code != 200 or not isinstance(body, dict) or not body.get("code"):
+                err = str((body or {}).get("error") or f"HTTP {r.status_code}")
+                return {"ok": False, "status": r.status_code, "error": err}
+            return {
+                "ok": True,
+                "code": str(body["code"]).strip(),
+                "expires_in": int(body.get("expiresIn") or 300),
+                "pair_url": f"{base}/pair",
+            }
+    except Exception as exc:
+        logger.warning("Film4k device code request failed: %s", exc)
+        return {"ok": False, "status": 502, "error": f"Lỗi kết nối tới {base}: {exc}"}
+
+
+async def poll_film4k_device_code(code: str) -> Dict[str, Any]:
+    """Poll Film4k.pl device pairing code; saves session cookie once paired."""
+    clean_code = (code or "").strip().upper()
+    if not clean_code:
+        return {"ok": False, "status": 400, "error": "Thiếu mã ghép đôi."}
+
+    base = get_film4k_vod_base_url()
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Referer": f"{base}/",
+        "Origin": base,
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0), follow_redirects=True) as tmp:
+            r = await tmp.post(
+                f"{base}/api/auth/device/poll",
+                headers=headers,
+                json={"code": clean_code},
+            )
+            body: Dict[str, Any] = {}
+            try:
+                body = r.json() if r.content else {}
+            except Exception:
+                body = {}
+            if r.status_code == 404 or body.get("error") == "expired":
+                return {"ok": False, "expired": True, "status": r.status_code, "error": "Mã đã hết hạn"}
+            if r.status_code != 200:
+                return {"ok": False, "status": r.status_code, "error": str(body.get("error") or f"HTTP {r.status_code}")}
+            if body.get("ok"):
+                sess_cookie = _extract_session_cookie_from_response(r)
+                if not sess_cookie:
+                    return {"ok": False, "status": 500, "error": "Ghép đôi thành công nhưng không nhận được session cookie."}
+                save_film4k_cookie(sess_cookie)
+                status = await fetch_vod_auth_status(cookie_override=sess_cookie)
+                return {"ok": True, "paired": True, **status}
+            return {"ok": True, "paired": False, "pending": True}
+    except Exception as exc:
+        logger.warning("Film4k device poll failed: %s", exc)
+        return {"ok": False, "status": 502, "error": f"Lỗi kết nối tới {base}: {exc}"}
+
+
+async def fetch_vod_title(slug: str, cookie_override: str = "") -> Optional[Dict[str, Any]]:
+    """Fetch /api/title/{slug} with cookie so authenticated download entries are included."""
+    clean_slug = extract_slug_from_input(slug)
+    if not clean_slug:
+        return None
+    base = get_film4k_vod_base_url()
+    enc = urllib.parse.quote(clean_slug, safe="")
+    client = get_vod_client()
+    headers = _auth_headers(cookie_override=cookie_override)
+    for attempt in range(3):
+        try:
+            r = await client.get(f"{base}/api/title/{enc}", headers=headers)
+            if r.status_code == 200:
+                data = r.json()
+                if isinstance(data, dict) and data.get("movie"):
+                    return data
+                return None
+            if r.status_code in (401, 403, 404):
+                return None
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                await asyncio.sleep(0.5 * (2 ** attempt))
+                continue
+            return None
+        except Exception as exc:
+            if attempt < 2:
+                await asyncio.sleep(0.5 * (2 ** attempt))
+                continue
+            logger.warning("Film4k /api/title/%s failed: %s", clean_slug, exc)
+            return None
+    return None
+
+
+def build_title_downloads(title_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize a /api/title/{slug} payload into downloadable file entries."""
+    movie = title_data.get("movie") or {}
+    slug = str(movie.get("slug") or "").strip()
+    title_vi = pick_locale_value(movie.get("title"), "vi")
+    title_en = pick_locale_value(movie.get("title"), "en")
+    title = title_vi or title_en or slug
+    episodes = title_data.get("episodes") or []
+    media_type = normalize_media_type(movie.get("mediaType")) or ("tv" if episodes else "movie")
+    year = movie.get("year")
+    poster = pick_locale_value(movie.get("poster"), "vi")
+    signed_in = bool(title_data.get("signedIn"))
+    is_admin = bool(title_data.get("admin"))
+
+    files: List[Dict[str, Any]] = []
+
+    for idx, dl in enumerate(_extract_download_entries(movie)):
+        name = str(dl.get("name") or "").strip()
+        size_bytes = dl.get("size")
+        res, is_cam = _extract_resolution(name)
+        direct_url = str(dl.get("url") or "").strip() or None
+        files.append({
+            "id": f"movie-{idx}",
+            "slug": slug,
+            "index": idx,
+            "name": name,
+            "size_bytes": size_bytes,
+            "size_text": _format_file_size(size_bytes),
+            "resolution": res,
+            "is_cam": is_cam,
+            "season": None,
+            "episode": None,
+            "episode_title": "",
+            "direct_url": direct_url,
+        })
+
+    for ep in episodes:
+        if not isinstance(ep, dict):
+            continue
+        season = ep.get("season")
+        episode = ep.get("episode")
+        ep_title = str(ep.get("title") or "").strip()
+        for idx, dl in enumerate(_extract_download_entries(ep)):
+            name = str(dl.get("name") or "").strip()
+            size_bytes = dl.get("size")
+            res, is_cam = _extract_resolution(name)
+            direct_url = str(dl.get("url") or "").strip() or None
+            files.append({
+                "id": f"s{season}e{episode}-{idx}",
+                "slug": slug,
+                "index": idx,
+                "name": name,
+                "size_bytes": size_bytes,
+                "size_text": _format_file_size(size_bytes),
+                "resolution": res,
+                "is_cam": is_cam,
+                "season": season,
+                "episode": episode,
+                "episode_title": ep_title,
+                "direct_url": direct_url,
+            })
+
+    return {
+        "slug": slug,
+        "title": title,
+        "title_en": title_en,
+        "media_type": media_type,
+        "year": year,
+        "poster": poster,
+        "signed_in": signed_in,
+        "is_admin": is_admin,
+        "file_count": len(files),
+        "files": files,
+    }
+
+
+async def request_film4k_download_link(
+    slug: str,
+    index: int = 0,
+    name: str = "",
+    season: Optional[int] = None,
+    episode: Optional[int] = None,
+    cookie_override: str = "",
+) -> Dict[str, Any]:
+    """Call POST /api/download/link on Film4k.pl (never bypasses ad gate)."""
+    clean_slug = extract_slug_from_input(slug)
+    if not clean_slug:
+        return {"ok": False, "status": 400, "error": "Thiếu slug hoặc URL phim.", "quota": None}
+
+    payload: Dict[str, Any] = {
+        "slug": clean_slug,
+        "index": max(0, int(index or 0)),
+    }
+    if season is not None:
+        payload["season"] = int(season)
+    if episode is not None:
+        payload["episode"] = int(episode)
+    clean_name = (name or "").strip()
+    if clean_name:
+        payload["name"] = clean_name
+
+    base = get_film4k_vod_base_url()
+    client = get_vod_client()
+    headers = _auth_headers(cookie_override=cookie_override, json_body=True)
+    try:
+        r = await client.post(f"{base}/api/download/link", headers=headers, json=payload)
+        body: Dict[str, Any] = {}
+        try:
+            parsed = r.json() if r.content else {}
+            if isinstance(parsed, dict):
+                body = parsed
+        except Exception:
+            body = {}
+
+        if r.status_code != 200:
+            err = str(body.get("error") or body.get("message") or f"HTTP {r.status_code}")
+            return {
+                "ok": False,
+                "status": r.status_code,
+                "error": err,
+                "quota": body.get("quota"),
+            }
+
+        dl_url = str(body.get("url") or "").strip()
+        is_direct = bool(body.get("direct", True))
+        gate_token = str(body.get("gateToken") or "").strip()
+        quota = body.get("quota")
+
+        if dl_url:
+            return {
+                "ok": True,
+                "url": dl_url,
+                "direct": is_direct,
+                "gate_token": gate_token,
+                "gate_url": "",
+                "quota": quota,
+            }
+        if gate_token:
+            return {
+                "ok": True,
+                "url": "",
+                "direct": False,
+                "gate_token": gate_token,
+                "gate_url": f"{base}/download/go?token={urllib.parse.quote(gate_token, safe='')}",
+                "quota": quota,
+                "note": "Tài khoản cần mở trang gate trên trình duyệt để nhận link tải.",
+            }
+        return {
+            "ok": False,
+            "status": 200,
+            "error": "Film4k.pl không trả về link tải hoặc mã gate.",
+            "quota": quota,
+        }
+    except Exception as exc:
+        logger.warning("Film4k /api/download/link failed for %s: %s", clean_slug, exc)
+        return {"ok": False, "status": 502, "error": f"Lỗi kết nối tới {base}: {exc}", "quota": None}
+
+
+# ------------------------------------------------------------------
 # Full-Site Crawl Manager
 # ------------------------------------------------------------------
 class Film4kCrawlManager:
@@ -1255,6 +1744,36 @@ async def _cli_main(args: argparse.Namespace) -> int:
     formats = [f.strip().lower() for f in (args.format or "json").split(",") if f.strip()]
     out_prefix = Path(args.out) if args.out else None
 
+    if args.slug and (args.downloads or args.resolve_downloads):
+        slug = extract_slug_from_input(args.slug)
+        if not slug:
+            print(f"Invalid slug or URL: {args.slug}", file=sys.stderr)
+            return 1
+        title_data = await fetch_vod_title(slug, cookie_override=args.cookie)
+        if not title_data:
+            print(f"Title not found on {get_film4k_vod_base_url()}: {slug}", file=sys.stderr)
+            return 1
+        built_dl = build_title_downloads(title_data)
+        auth_status = await fetch_vod_auth_status(cookie_override=args.cookie)
+        built_dl["auth_signed_in"] = auth_status["signed_in"]
+        built_dl["quota"] = auth_status["quota"]
+        if args.resolve_downloads:
+            for item in built_dl["files"]:
+                res = await request_film4k_download_link(
+                    slug=item["slug"],
+                    index=item["index"],
+                    name=item["name"],
+                    season=item["season"],
+                    episode=item["episode"],
+                    cookie_override=args.cookie,
+                )
+                item["download_result"] = res
+                if res.get("status") in (401, 429):
+                    break
+                await asyncio.sleep(0.4)
+        print(json.dumps(built_dl, ensure_ascii=False, indent=2))
+        return 0
+
     if args.slug:
         slug = extract_slug_from_input(args.slug)
         if not slug:
@@ -1339,6 +1858,13 @@ def _write_cli_outputs(
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Extract video links from https://film4k.pl/")
     p.add_argument("--slug", default="", help="Single film4k.pl URL or slug")
+    p.add_argument("--downloads", action="store_true", help="List downloadable files for --slug (needs login cookie)")
+    p.add_argument(
+        "--resolve-downloads",
+        action="store_true",
+        help="Resolve download links via /api/download/link for --slug (needs login cookie)",
+    )
+    p.add_argument("--cookie", default="", help="Optional Film4k session cookie override for CLI")
     p.add_argument("--all", action="store_true", help="Crawl entire catalog (or filtered range)")
     p.add_argument("--type", default="all", choices=["all", "movie", "tv"], help="Media type filter")
     p.add_argument("--genre", default="", help="Genre name filter (e.g. 'Phim Hành Động')")

@@ -17,6 +17,7 @@ from config import Config
 from film4k_vod import (
     DEFAULT_FILM4K_BASE_URL,
     PngStreamUnwrapper,
+    build_title_downloads,
     build_title_links,
     crawl_manager,
     decode_proxy_url,
@@ -25,9 +26,11 @@ from film4k_vod import (
     export_ndjson,
     export_txt,
     extract_slug_from_input,
+    fetch_vod_auth_status,
     fetch_vod_genres,
     fetch_vod_home,
     fetch_vod_suggest,
+    fetch_vod_title,
     fetch_vod_watch,
     get_film4k_vod_base_url,
     get_vod_client,
@@ -35,9 +38,15 @@ from film4k_vod import (
     is_allowed_film4k_host,
     is_safe_public_url,
     make_proxy_url,
+    normalize_film4k_cookie,
     normalize_media_type,
     pick_locale_value,
+    poll_film4k_device_code,
+    request_film4k_device_code,
+    request_film4k_download_link,
     rewrite_m3u8,
+    save_film4k_cookie,
+    signin_film4k,
     verify_proxy_token,
 )
 
@@ -2163,6 +2172,124 @@ async def vod_export_api(
 
 
 # ==================================================================
+# Film4k.pl Authenticated Session & Download Link APIs
+# ==================================================================
+@film4k_router.get("/vod/auth/me")
+@film4k_router.get("/film4k/vod/auth/me")
+async def vod_auth_me_api():
+    """Return Film4k.pl auth status and download quota (never exposes raw cookie)."""
+    return JSONResponse(await fetch_vod_auth_status())
+
+
+@film4k_router.post("/vod/auth/cookie")
+@film4k_router.post("/film4k/vod/auth/cookie")
+async def vod_auth_cookie_api(request: Request):
+    """Save a Film4k.pl session cookie to Config + .env and return auth status."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    raw_cookie = str((body or {}).get("cookie") or "").strip()
+    if not raw_cookie:
+        raise HTTPException(status_code=400, detail="Vui lòng dán cookie session=...")
+    normalized = normalize_film4k_cookie(raw_cookie)
+    if not normalized:
+        raise HTTPException(status_code=400, detail="Cookie không hợp lệ.")
+    save_film4k_cookie(normalized)
+    status = await fetch_vod_auth_status(cookie_override=normalized)
+    return JSONResponse({"ok": True, **status})
+
+
+@film4k_router.post("/vod/auth/signin")
+@film4k_router.post("/film4k/vod/auth/signin")
+async def vod_auth_signin_api(request: Request):
+    """Sign in to Film4k.pl via email + password (never logs/echoes credentials)."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    email = str((body or {}).get("email") or "").strip()
+    password = str((body or {}).get("password") or "")
+    res = await signin_film4k(email, password)
+    status_code = 200 if res.get("ok") else int(res.get("status") or 400)
+    if status_code < 100 or status_code > 599:
+        status_code = 400
+    return JSONResponse(res, status_code=status_code)
+
+
+@film4k_router.post("/vod/auth/device/code")
+@film4k_router.post("/film4k/vod/auth/device/code")
+async def vod_auth_device_code_api():
+    """Request a 6-char pairing code for https://film4k.pl/pair."""
+    res = await request_film4k_device_code()
+    status_code = 200 if res.get("ok") else int(res.get("status") or 502)
+    return JSONResponse(res, status_code=status_code)
+
+
+@film4k_router.post("/vod/auth/device/poll")
+@film4k_router.post("/film4k/vod/auth/device/poll")
+async def vod_auth_device_poll_api(request: Request):
+    """Poll 6-char pairing code status; persists session cookie when paired."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    code = str((body or {}).get("code") or "").strip()
+    res = await poll_film4k_device_code(code)
+    return JSONResponse(res)
+
+
+@film4k_router.get("/vod/downloads")
+@film4k_router.get("/film4k/vod/downloads")
+async def vod_downloads_api(target: str = ""):
+    """List downloadable files for a Film4k.pl movie or series."""
+    slug = extract_slug_from_input(target)
+    if not slug:
+        raise HTTPException(status_code=400, detail="Missing or invalid Film4k.pl URL or slug")
+    title_data, auth_status = await asyncio.gather(
+        fetch_vod_title(slug),
+        fetch_vod_auth_status(),
+    )
+    if not title_data:
+        raise HTTPException(status_code=404, detail=f"Title not found on {get_film4k_vod_base_url()}: {slug}")
+    built = build_title_downloads(title_data)
+    built["auth_signed_in"] = auth_status["signed_in"]
+    built["quota"] = auth_status["quota"]
+    return JSONResponse(built)
+
+
+@film4k_router.post("/vod/download/link")
+@film4k_router.post("/film4k/vod/download/link")
+async def vod_download_link_api(request: Request):
+    """Resolve a single download link via POST /api/download/link on Film4k.pl."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    slug = str(body.get("slug") or body.get("target") or "").strip()
+    index = int(body.get("index") or 0)
+    name = str(body.get("name") or "").strip()
+    season_raw = body.get("season")
+    episode_raw = body.get("episode")
+    season = int(season_raw) if season_raw is not None and str(season_raw).strip() != "" else None
+    episode = int(episode_raw) if episode_raw is not None and str(episode_raw).strip() != "" else None
+
+    res = await request_film4k_download_link(
+        slug=slug,
+        index=index,
+        name=name,
+        season=season,
+        episode=episode,
+    )
+    status_code = 200 if res.get("ok") else int(res.get("status") or 400)
+    if status_code < 100 or status_code > 599:
+        status_code = 400
+    return JSONResponse(res, status_code=status_code)
+
+
+# ==================================================================
 # Dedicated Web UI: Film4k.pl All-Video Link Extractor (/film4k/videos)
 # ==================================================================
 @film4k_router.get("/videos", response_class=HTMLResponse)
@@ -2301,6 +2428,9 @@ async def film4k_videos_ui():
       </button>
       <button class="tab" id="tab-quick-btn" onclick="switchTab('quick')">
         <i class="fa-solid fa-bolt"></i> Lấy link nhanh theo URL / Tìm kiếm
+      </button>
+      <button class="tab" id="tab-download-btn" onclick="switchTab('download')">
+        <i class="fa-solid fa-download"></i> Tải Phim (Download Links)
       </button>
     </div>
 
@@ -2451,6 +2581,7 @@ async def film4k_videos_ui():
             <p id="qd-meta" style="font-size:0.8rem;color:var(--muted);margin-top:4px;"></p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-primary btn-sm" onclick="jumpToDownloads()"><i class="fa-solid fa-download"></i> Xem file tải về</button>
             <button class="btn btn-accent btn-sm" onclick="copyQuickAll('playable')"><i class="fa-solid fa-copy"></i> Copy All Playable</button>
             <button class="btn btn-outline btn-sm" onclick="copyQuickAll('permalink')"><i class="fa-solid fa-link"></i> Copy All Permalink</button>
             <button class="btn btn-outline btn-sm" onclick="copyQuickAll('raw')"><i class="fa-solid fa-globe"></i> Copy All Raw</button>
@@ -2468,6 +2599,104 @@ async def film4k_videos_ui():
               </tr>
             </thead>
             <tbody id="qd-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: AUTHENTICATED DOWNLOAD LINKS -->
+    <section id="tab-download" class="hidden">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+          <div>
+            <h3 style="font-size:0.98rem;"><i class="fa-solid fa-user-shield" style="color:#60a5fa;"></i> Tài khoản Film4k.pl & Hạn mức tải</h3>
+            <p id="dl-auth-status" style="font-size:0.82rem;color:var(--muted);margin-top:4px;">Đang kiểm tra trạng thái đăng nhập...</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-outline btn-sm" onclick="loadAuthStatus()"><i class="fa-solid fa-rotate"></i> Làm mới</button>
+            <button class="btn btn-primary btn-sm" onclick="toggleLoginBox()"><i class="fa-solid fa-key"></i> Đăng nhập / Đổi tài khoản</button>
+          </div>
+        </div>
+        <div id="dl-quota-bar" style="margin-top:10px;font-size:0.8rem;color:#cbd5e1;" class="hidden"></div>
+
+        <div id="dl-login-box" class="hidden" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
+          <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:16px;">
+            <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:10px;padding:14px;">
+              <h4 style="font-size:0.86rem;margin-bottom:6px;"><i class="fa-solid fa-qrcode" style="color:#34d399;"></i> 1. Ghép đôi 6 ký tự (khuyên dùng cho Google/Telegram)</h4>
+              <p style="font-size:0.76rem;color:var(--muted);margin-bottom:10px;">Lấy mã 6 ký tự rồi nhập tại <a href="{base_url}/pair" target="_blank" style="color:#60a5fa;">{base_url}/pair</a>.</p>
+              <button class="btn btn-accent btn-sm" onclick="startDevicePair()" id="btn-pair"><i class="fa-solid fa-link"></i> Lấy mã ghép đôi</button>
+              <div id="pair-result" class="hidden" style="margin-top:10px;">
+                <div style="font-size:1.4rem;font-weight:800;letter-spacing:4px;color:#34d399;" id="pair-code"></div>
+                <div style="font-size:0.76rem;color:var(--muted);margin-top:4px;" id="pair-msg"></div>
+              </div>
+            </div>
+
+            <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:10px;padding:14px;">
+              <h4 style="font-size:0.86rem;margin-bottom:6px;"><i class="fa-solid fa-envelope" style="color:#60a5fa;"></i> 2. Email & Mật khẩu</h4>
+              <label>Email</label>
+              <input id="dl-email" type="email" placeholder="email@example.com" style="margin-bottom:8px;">
+              <label>Mật khẩu</label>
+              <input id="dl-pass" type="password" placeholder="••••••••" style="margin-bottom:10px;" onkeydown="if(event.key==='Enter')submitEmailLogin()">
+              <button class="btn btn-primary btn-sm" onclick="submitEmailLogin()"><i class="fa-solid fa-right-to-bracket"></i> Đăng nhập</button>
+            </div>
+
+            <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:10px;padding:14px;">
+              <h4 style="font-size:0.86rem;margin-bottom:6px;"><i class="fa-solid fa-cookie-bite" style="color:#fbbf24;"></i> 3. Dán Cookie <code>session=...</code></h4>
+              <p style="font-size:0.76rem;color:var(--muted);margin-bottom:8px;">Lấy từ F12 → Application → Cookies trên <b>film4k.pl</b>.</p>
+              <input id="dl-cookie" type="password" placeholder="session=eyJ..." style="margin-bottom:10px;" onkeydown="if(event.key==='Enter')submitCookieLogin()">
+              <button class="btn btn-outline btn-sm" onclick="submitCookieLogin()"><i class="fa-solid fa-floppy-disk"></i> Lưu Cookie</button>
+            </div>
+          </div>
+          <div id="dl-login-msg" style="margin-top:10px;font-size:0.8rem;"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="grid" style="grid-template-columns: 1fr auto;">
+          <div>
+            <label>Dán URL film4k.pl (/movie/..., /watch/..., /download/...) hoặc slug</label>
+            <input id="dl-target" placeholder="https://film4k.pl/download/avatar" onkeydown="if(event.key==='Enter')loadDownloads()">
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="btn btn-accent" onclick="loadDownloads()"><i class="fa-solid fa-file-arrow-down"></i> Lấy danh sách file tải</button>
+          </div>
+        </div>
+        <div class="grid" style="grid-template-columns: 1fr auto; margin-top:14px;">
+          <div>
+            <label>Hoặc tìm kiếm phim / series để lấy link tải</label>
+            <input id="dl-search" placeholder="VD: avatar, titans..." onkeydown="if(event.key==='Enter')searchForDownloads()">
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="btn btn-primary" onclick="searchForDownloads()"><i class="fa-solid fa-search"></i> Tìm phim</button>
+          </div>
+        </div>
+        <div id="dl-search-results" class="search-results"></div>
+      </div>
+
+      <div class="card hidden" id="dl-detail">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+          <div>
+            <h3 id="dld-title" style="font-size:1.1rem;"></h3>
+            <p id="dld-meta" style="font-size:0.8rem;color:var(--muted);margin-top:4px;"></p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-accent btn-sm" id="btn-dl-all" onclick="resolveAllDownloads()"><i class="fa-solid fa-bolt"></i> Lấy tất cả link</button>
+            <button class="btn btn-primary btn-sm" onclick="copyAllResolvedDownloads()"><i class="fa-solid fa-copy"></i> Copy tất cả link</button>
+            <button class="btn btn-outline btn-sm" onclick="exportDownloadsTxt()"><i class="fa-solid fa-file-lines"></i> Xuất TXT</button>
+          </div>
+        </div>
+        <div id="dld-note" class="note hidden" style="margin-top:12px;margin-bottom:0;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tập / Chất lượng</th>
+                <th>Tên file & Dung lượng</th>
+                <th>Link tải / Trạng thái</th>
+                <th>Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="dld-body"></tbody>
           </table>
         </div>
       </div>
@@ -2490,6 +2719,10 @@ async def film4k_videos_ui():
     let pollTimer = null;
     let hlsInstance = null;
     let quickData = null;
+    let dlData = null;
+    let dlResolved = {{}};
+    let pairTimer = null;
+    let authLoaded = false;
 
     function toast(msg) {{
       const el = document.getElementById('toast');
@@ -2515,8 +2748,349 @@ async def film4k_videos_ui():
     function switchTab(name) {{
       document.getElementById('tab-crawl').classList.toggle('hidden', name !== 'crawl');
       document.getElementById('tab-quick').classList.toggle('hidden', name !== 'quick');
+      document.getElementById('tab-download').classList.toggle('hidden', name !== 'download');
       document.getElementById('tab-crawl-btn').classList.toggle('active', name === 'crawl');
       document.getElementById('tab-quick-btn').classList.toggle('active', name === 'quick');
+      document.getElementById('tab-download-btn').classList.toggle('active', name === 'download');
+      if (name === 'download' && !authLoaded) {{
+        authLoaded = true;
+        loadAuthStatus();
+      }}
+    }}
+
+    function jumpToDownloads() {{
+      if (!quickData || !quickData.slug) return;
+      document.getElementById('dl-target').value = quickData.slug;
+      switchTab('download');
+      loadDownloads(quickData.slug);
+    }}
+
+    function toggleLoginBox(forceShow) {{
+      const box = document.getElementById('dl-login-box');
+      if (typeof forceShow === 'boolean') box.classList.toggle('hidden', !forceShow);
+      else box.classList.toggle('hidden');
+    }}
+
+    function formatQuota(q) {{
+      if (!q) return '';
+      if (!q.direct) return 'Chế độ tải: Qua trang gate (cần mở trình duyệt để nhận link tải).';
+      if (q.perDay) return `Hạn mức hôm nay: đã dùng ${{q.usedToday ?? 0}} / ${{q.perDay}} lượt tải trực tiếp.`;
+      if (q.total) return `Tổng hạn mức: đã dùng ${{q.usedTotal ?? 0}} / ${{q.total}} lượt tải trực tiếp.`;
+      return 'Tải trực tiếp không giới hạn lượt.';
+    }}
+
+    function renderAuthStatus(st) {{
+      const el = document.getElementById('dl-auth-status');
+      const qb = document.getElementById('dl-quota-bar');
+      if (st && st.signed_in && st.user) {{
+        const u = st.user;
+        const badges = [];
+        if (u.admin) badges.push('<span class="pill pill-4k">Admin</span>');
+        if (u.premium) badges.push('<span class="pill pill-ok">Premium</span>');
+        if (u.directDownloads) badges.push('<span class="pill pill-ok">Direct DL</span>');
+        el.innerHTML = `<span style="color:#34d399;font-weight:700;">Đã đăng nhập:</span> ${{esc(u.name || '')}} (${{esc(u.email || '')}}) ${{badges.join('')}}`;
+        const qText = formatQuota(st.quota);
+        if (qText) {{
+          qb.textContent = qText;
+          qb.classList.remove('hidden');
+        }} else {{
+          qb.classList.add('hidden');
+        }}
+      }} else {{
+        el.innerHTML = '<span style="color:#fbbf24;font-weight:700;">Chưa đăng nhập Film4k.pl (hoặc cookie đã hết hạn).</span> Vui lòng đăng nhập bên dưới để lấy link tải.';
+        qb.classList.add('hidden');
+        toggleLoginBox(true);
+      }}
+    }}
+
+    async function loadAuthStatus() {{
+      try {{
+        const r = await fetch('/film4k/vod/auth/me');
+        renderAuthStatus(await r.json());
+      }} catch (e) {{
+        document.getElementById('dl-auth-status').textContent = 'Không kiểm tra được trạng thái đăng nhập.';
+      }}
+    }}
+
+    async function startDevicePair() {{
+      if (pairTimer) {{ clearInterval(pairTimer); pairTimer = null; }}
+      const resBox = document.getElementById('pair-result');
+      const codeEl = document.getElementById('pair-code');
+      const msgEl = document.getElementById('pair-msg');
+      const btn = document.getElementById('btn-pair');
+      btn.disabled = true;
+      try {{
+        const r = await fetch('/film4k/vod/auth/device/code', {{ method: 'POST' }});
+        const d = await r.json();
+        if (!d.ok || !d.code) {{
+          toast(d.error || 'Không lấy được mã ghép đôi');
+          return;
+        }}
+        resBox.classList.remove('hidden');
+        codeEl.textContent = d.code;
+        msgEl.innerHTML = `Nhập mã tại <a href="${{esc(d.pair_url)}}" target="_blank" style="color:#60a5fa;">${{esc(d.pair_url)}}</a>. Đang chờ xác nhận...`;
+        pairTimer = setInterval(async () => {{
+          try {{
+            const pr = await fetch('/film4k/vod/auth/device/poll', {{
+              method: 'POST',
+              headers: {{ 'Content-Type': 'application/json' }},
+              body: JSON.stringify({{ code: d.code }}),
+            }});
+            const pd = await pr.json();
+            if (pd.paired) {{
+              clearInterval(pairTimer); pairTimer = null;
+              msgEl.innerHTML = '<span style="color:#34d399;font-weight:700;">Ghép đôi thành công!</span>';
+              renderAuthStatus(pd);
+              toggleLoginBox(false);
+              toast('Đăng nhập Film4k.pl thành công!');
+            }} else if (pd.expired || pd.ok === false) {{
+              clearInterval(pairTimer); pairTimer = null;
+              msgEl.innerHTML = `<span style="color:#f87171;">${{esc(pd.error || 'Mã đã hết hạn')}}</span>`;
+            }}
+          }} catch (e) {{}}
+        }}, 2500);
+      }} catch (e) {{
+        toast('Lỗi lấy mã ghép đôi');
+      }} finally {{
+        btn.disabled = false;
+      }}
+    }}
+
+    async function submitEmailLogin() {{
+      const email = document.getElementById('dl-email').value.trim();
+      const password = document.getElementById('dl-pass').value;
+      const msg = document.getElementById('dl-login-msg');
+      msg.textContent = 'Đang đăng nhập...';
+      msg.style.color = '#9ca3af';
+      try {{
+        const r = await fetch('/film4k/vod/auth/signin', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ email, password }}),
+        }});
+        const d = await r.json();
+        if (d.ok) {{
+          document.getElementById('dl-pass').value = '';
+          msg.textContent = 'Đăng nhập thành công!';
+          msg.style.color = '#34d399';
+          renderAuthStatus(d);
+          toggleLoginBox(false);
+        }} else {{
+          msg.textContent = d.error || 'Đăng nhập thất bại.';
+          msg.style.color = '#f87171';
+        }}
+      }} catch (e) {{
+        msg.textContent = 'Lỗi kết nối.';
+        msg.style.color = '#f87171';
+      }}
+    }}
+
+    async function submitCookieLogin() {{
+      const cookie = document.getElementById('dl-cookie').value.trim();
+      const msg = document.getElementById('dl-login-msg');
+      if (!cookie) return;
+      msg.textContent = 'Đang lưu cookie...';
+      msg.style.color = '#9ca3af';
+      try {{
+        const r = await fetch('/film4k/vod/auth/cookie', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ cookie }}),
+        }});
+        const d = await r.json();
+        if (d.ok) {{
+          document.getElementById('dl-cookie').value = '';
+          renderAuthStatus(d);
+          if (d.signed_in) {{
+            msg.textContent = 'Cookie hợp lệ, đã lưu vào .env!';
+            msg.style.color = '#34d399';
+            toggleLoginBox(false);
+          }} else {{
+            msg.textContent = 'Đã lưu cookie nhưng Film4k.pl báo chưa đăng nhập (cookie hết hạn hoặc sai).';
+            msg.style.color = '#fbbf24';
+          }}
+        }} else {{
+          msg.textContent = d.detail || d.error || 'Không lưu được cookie.';
+          msg.style.color = '#f87171';
+        }}
+      }} catch (e) {{
+        msg.textContent = 'Lỗi kết nối.';
+        msg.style.color = '#f87171';
+      }}
+    }}
+
+    async function searchForDownloads() {{
+      const q = document.getElementById('dl-search').value.trim();
+      if (!q) return;
+      const box = document.getElementById('dl-search-results');
+      box.innerHTML = '<p style="color:var(--muted);font-size:0.84rem;">Đang tìm kiếm...</p>';
+      const r = await fetch(`/film4k/vod/browse?page=1&q=${{encodeURIComponent(q)}}`);
+      const d = await r.json();
+      const items = d.items || [];
+      if (!items.length) {{
+        box.innerHTML = '<p style="color:var(--muted);font-size:0.84rem;">Không tìm thấy phim phù hợp.</p>';
+        return;
+      }}
+      box.innerHTML = items.map(it => `
+        <div class="movie-card" onclick='loadDownloads(${{JSON.stringify(it.slug)}})'>
+          <img src="${{esc(it.poster)}}" alt="" loading="lazy">
+          <div class="info">
+            <div class="title">${{esc(it.title)}}</div>
+            <div class="sub">${{it.media_type === 'tv' ? 'Series' : 'Movie'}} • ${{esc(it.year || '')}} ${{esc(it.max_res || '')}}</div>
+          </div>
+        </div>
+      `).join('');
+    }}
+
+    async function loadDownloads(targetOverride) {{
+      const target = (targetOverride || document.getElementById('dl-target').value).trim();
+      if (!target) return;
+      document.getElementById('dl-target').value = target;
+      const r = await fetch(`/film4k/vod/downloads?target=${{encodeURIComponent(target)}}`);
+      if (!r.ok) {{
+        toast('Không tìm thấy phim!');
+        return;
+      }}
+      dlData = await r.json();
+      dlResolved = {{}};
+      document.getElementById('dl-detail').classList.remove('hidden');
+      document.getElementById('dld-title').textContent = `${{dlData.title}} (${{dlData.year || ''}})`;
+      document.getElementById('dld-meta').textContent = `${{dlData.media_type === 'tv' ? 'Series' : 'Movie'}} • ${{dlData.file_count}} file tải về`;
+      if (dlData.quota) {{
+        const qb = document.getElementById('dl-quota-bar');
+        qb.textContent = formatQuota(dlData.quota);
+        qb.classList.remove('hidden');
+      }}
+      const note = document.getElementById('dld-note');
+      if (!dlData.auth_signed_in) {{
+        note.innerHTML = '<b>Chưa đăng nhập Film4k.pl</b> — danh sách file tải bị ẩn khi chưa có session hợp lệ. Hãy đăng nhập ở thẻ tài khoản phía trên rồi tải lại.';
+        note.classList.remove('hidden');
+      }} else if (!dlData.file_count) {{
+        note.textContent = 'Phim này hiện chưa có file tải về trên Film4k.pl.';
+        note.classList.remove('hidden');
+      }} else {{
+        note.classList.add('hidden');
+      }}
+      renderDownloadsTable();
+      document.getElementById('dl-detail').scrollIntoView({{ behavior: 'smooth' }});
+    }}
+
+    function renderDownloadsTable() {{
+      const tbody = document.getElementById('dld-body');
+      const files = (dlData && dlData.files) || [];
+      if (!files.length) {{
+        tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:20px;">Không có file tải nào.</td></tr>';
+        return;
+      }}
+      tbody.innerHTML = files.map((f, idx) => {{
+        const ep = (f.season != null && f.episode != null) ? `S${{String(f.season).padStart(2,'0')}}E${{String(f.episode).padStart(2,'0')}} ${{f.episode_title || ''}}` : 'Movie';
+        const resCls = f.is_cam ? '' : 'pill-ok';
+        const res = dlResolved[idx];
+        let statusHtml = '<span style="color:var(--muted);font-size:0.76rem;">Chưa lấy link</span>';
+        if (res) {{
+          if (res.ok && res.url) {{
+            statusHtml = `<div class="mono">${{esc(res.url)}}</div>
+              <div style="margin-top:5px;display:flex;gap:6px;flex-wrap:wrap;">
+                <a class="btn btn-accent btn-sm" href="${{esc(res.url)}}" target="_blank" rel="noreferrer"><i class="fa-solid fa-download"></i> Tải ngay</a>
+                <button class="btn btn-primary btn-sm" onclick='copyText(${{JSON.stringify(res.url)}}, "Đã copy link tải!")'>Copy</button>
+              </div>`;
+          }} else if (res.ok && res.gate_url) {{
+            statusHtml = `<div style="color:#fbbf24;font-size:0.76rem;">${{esc(res.note || 'Cần mở trang gate trên trình duyệt.')}}</div>
+              <div style="margin-top:5px;display:flex;gap:6px;flex-wrap:wrap;">
+                <a class="btn btn-primary btn-sm" href="${{esc(res.gate_url)}}" target="_blank" rel="noreferrer"><i class="fa-solid fa-up-right-from-square"></i> Mở trang Gate</a>
+                <button class="btn btn-outline btn-sm" onclick='copyText(${{JSON.stringify(res.gate_url)}}, "Đã copy link gate!")'>Copy Gate</button>
+              </div>`;
+          }} else {{
+            statusHtml = `<span style="color:#f87171;font-size:0.78rem;">${{esc(res.error || 'Lỗi')}}</span>`;
+          }}
+        }} else if (f.direct_url) {{
+          statusHtml = `<div class="mono">${{esc(f.direct_url)}}</div>`;
+        }}
+        return `<tr>
+          <td><strong>${{esc(ep)}}</strong><div style="margin-top:3px;">${{f.resolution ? `<span class="pill ${{resCls}}">${{esc(f.resolution)}}</span>` : ''}}</div></td>
+          <td><div style="word-break:break-word;">${{esc(f.name || 'Download')}}</div><div style="font-size:0.72rem;color:var(--muted);margin-top:2px;">${{esc(f.size_text || '')}}</div></td>
+          <td>${{statusHtml}}</td>
+          <td style="white-space:nowrap;">
+            <button class="btn btn-accent btn-sm" onclick="resolveOneDownload(${{idx}})"><i class="fa-solid fa-link"></i> Lấy link tải</button>
+          </td>
+        </tr>`;
+      }}).join('');
+    }}
+
+    async function resolveOneDownload(idx) {{
+      if (!dlData || !dlData.files || !dlData.files[idx]) return null;
+      const f = dlData.files[idx];
+      const payload = {{ slug: f.slug, index: f.index }};
+      if (f.name) payload.name = f.name;
+      if (f.season != null) payload.season = f.season;
+      if (f.episode != null) payload.episode = f.episode;
+      const r = await fetch('/film4k/vod/download/link', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(payload),
+      }});
+      const d = await r.json();
+      dlResolved[idx] = d;
+      if (d.quota) {{
+        const qb = document.getElementById('dl-quota-bar');
+        qb.textContent = formatQuota(d.quota);
+        qb.classList.remove('hidden');
+      }}
+      renderDownloadsTable();
+      return d;
+    }}
+
+    async function resolveAllDownloads() {{
+      if (!dlData || !(dlData.files || []).length) return;
+      const btn = document.getElementById('btn-dl-all');
+      btn.disabled = true;
+      try {{
+        for (let i = 0; i < dlData.files.length; i++) {{
+          const res = await resolveOneDownload(i);
+          if (res && !res.ok && (res.status === 401 || res.status === 429)) {{
+            toast(res.error || 'Đã dừng lấy link.');
+            break;
+          }}
+          if (i < dlData.files.length - 1) {{
+            await new Promise(r => setTimeout(r, 400));
+          }}
+        }}
+      }} finally {{
+        btn.disabled = false;
+      }}
+    }}
+
+    function _collectResolvedDownloadLinks() {{
+      const out = [];
+      const files = (dlData && dlData.files) || [];
+      for (let i = 0; i < files.length; i++) {{
+        const res = dlResolved[i];
+        const link = (res && (res.url || res.gate_url)) || files[i].direct_url || '';
+        if (link) out.push(link);
+      }}
+      return out;
+    }}
+
+    function copyAllResolvedDownloads() {{
+      const links = _collectResolvedDownloadLinks();
+      if (!links.length) {{
+        toast('Chưa có link tải nào được lấy.');
+        return;
+      }}
+      copyText(links.join('\\n'), `Đã copy ${{links.length}} link tải!`);
+    }}
+
+    function exportDownloadsTxt() {{
+      const links = _collectResolvedDownloadLinks();
+      if (!links.length) {{
+        toast('Chưa có link tải nào để xuất.');
+        return;
+      }}
+      const blob = new Blob([links.join('\\n') + '\\n'], {{ type: 'text/plain;charset=utf-8' }});
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${{(dlData && dlData.slug) || 'film4k'}}_downloads.txt`;
+      a.click();
     }}
 
     function playUrl(url, title) {{
