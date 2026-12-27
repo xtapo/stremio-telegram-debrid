@@ -33,6 +33,7 @@ from film4k_vod import (
     fetch_vod_title,
     fetch_vod_watch,
     get_film4k_vod_base_url,
+    get_last_vod_status,
     get_vod_client,
     get_vod_headers,
     is_allowed_film4k_host,
@@ -508,6 +509,7 @@ async def manifest_endpoint(api_key: str = ""):
 @film4k_router.get("/{api_key}/film4k/catalog/{type}/{id}.json")
 @film4k_router.get("/{api_key}/film4k/catalog/{type}/{id}/{extra}.json")
 async def catalog_endpoint(
+    request: Request,
     type: str,
     id: str,
     extra: Optional[str] = None,
@@ -522,20 +524,27 @@ async def catalog_endpoint(
     skip_val = 0
 
     if extra:
-        pairs = extra.split("&")
-        for p in pairs:
-            if "=" in p:
-                k, v = p.split("=", 1)
-                v = urllib.parse.unquote(v).strip()
-                if k == "genre":
-                    genre_filter = v
-                elif k == "search":
-                    search_query = v
-                elif k == "skip":
-                    try:
-                        skip_val = int(v)
-                    except ValueError:
-                        skip_val = 0
+        raw_extra = extra
+        try:
+            raw_path = request.scope.get("raw_path", b"").decode("utf-8", errors="ignore")
+            marker = f"/{id}/"
+            if marker in raw_path:
+                tail = raw_path.split(marker, 1)[1]
+                if tail.endswith(".json"):
+                    raw_extra = tail[:-5]
+        except Exception:
+            raw_extra = extra
+        for k, v in urllib.parse.parse_qsl(raw_extra, keep_blank_values=False):
+            v = v.strip()
+            if k == "genre":
+                genre_filter = v
+            elif k == "search":
+                search_query = v
+            elif k == "skip":
+                try:
+                    skip_val = int(v)
+                except ValueError:
+                    skip_val = 0
 
     metas = []
     base_url = get_film4k_base_url()
@@ -552,6 +561,15 @@ async def catalog_endpoint(
             genre=genre_filter,
             query=search_query,
         )
+        if data.get("status") != 200:
+            logger.warning(
+                "Film4k VOD catalog %s returned upstream status %s (genre=%r, search=%r, page=%s)",
+                id,
+                data.get("status"),
+                genre_filter,
+                search_query,
+                page,
+            )
         for it in data.get("list") or []:
             slug = str(it.get("slug") or "").strip()
             if not slug:
@@ -1196,10 +1214,17 @@ async def film4k_status():
     events = await fetch_film4k_events()
     cookie = get_film4k_cookie()
     crawl_st = crawl_manager.get_status()
+    vod_probe = await fetch_vod_home(page=1, media_type="movie")
+    last_vod = get_last_vod_status()
     
     return JSONResponse({
-        "status": "online" if len(channels) > 0 else "offline",
+        "status": "online" if (len(channels) > 0 or vod_probe.get("status") == 200) else "offline",
         "vod_base_url": get_film4k_vod_base_url(),
+        "vod_catalog_status": vod_probe.get("status"),
+        "vod_sample_count": len(vod_probe.get("list") or []),
+        "vod_total_movies": vod_probe.get("total", 0),
+        "vod_last_status": last_vod.get("status"),
+        "vod_last_error": last_vod.get("error"),
         "channels_count": len(channels),
         "events_count": len(events),
         "cookie_configured": bool(cookie),

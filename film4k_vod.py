@@ -58,6 +58,7 @@ CRAWL_OUTPUT_PATH = Path(__file__).resolve().parent / "temp_cache" / "film4k_all
 _vod_client: Optional[httpx.AsyncClient] = None
 _vod_client_loop: Optional[asyncio.AbstractEventLoop] = None
 _vod_cache: Dict[str, Tuple[Any, float]] = {}
+_last_vod_status: Dict[str, Any] = {"status": 0, "error": "", "url": ""}
 
 HOME_CACHE_TTL = 180      # 3 minutes
 GENRES_CACHE_TTL = 1800   # 30 minutes
@@ -80,14 +81,20 @@ def get_vod_headers(include_cookie: bool = False) -> Dict[str, str]:
     base = get_film4k_vod_base_url()
     headers = {
         "User-Agent": DEFAULT_USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
         "Referer": f"{base}/",
         "Origin": base,
     }
     if include_cookie:
-        cookie = (getattr(Config, "FILM4K_COOKIE", "") or os.getenv("FILM4K_COOKIE", "")).strip()
+        cookie = _get_effective_cookie()
         if cookie:
             headers["Cookie"] = cookie
     return headers
+
+
+def get_last_vod_status() -> Dict[str, Any]:
+    return dict(_last_vod_status)
 
 
 def get_vod_client() -> httpx.AsyncClient:
@@ -506,13 +513,29 @@ async def _get_json_with_retry(
     base = get_film4k_vod_base_url()
     url = path if path.startswith("http") else f"{base}{path}"
     client = get_vod_client()
-    headers = get_vod_headers(include_cookie=include_cookie)
+    use_cookie = include_cookie
+    headers = get_vod_headers(include_cookie=use_cookie)
+    retried_with_cookie = False
 
     for attempt in range(retries):
         try:
             r = await client.get(url, params=params, headers=headers)
             if r.status_code == 200:
+                _last_vod_status["status"] = 200
+                _last_vod_status["error"] = ""
+                _last_vod_status["url"] = str(r.url)
                 return 200, r.json()
+            snippet = (r.text or "")[:200].replace("\n", " ").strip()
+            logger.warning("Film4k VOD HTTP %s for %s: %s", r.status_code, r.url, snippet)
+            _last_vod_status["status"] = r.status_code
+            _last_vod_status["error"] = snippet
+            _last_vod_status["url"] = str(r.url)
+            if r.status_code in (401, 403) and not use_cookie and not retried_with_cookie and _get_effective_cookie():
+                retried_with_cookie = True
+                use_cookie = True
+                headers = get_vod_headers(include_cookie=True)
+                logger.info("Film4k VOD retrying %s with FILM4K_COOKIE", url)
+                continue
             if r.status_code in (401, 403, 404):
                 return r.status_code, None
             if r.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
@@ -520,6 +543,9 @@ async def _get_json_with_retry(
                 continue
             return r.status_code, None
         except Exception as exc:
+            _last_vod_status["status"] = 0
+            _last_vod_status["error"] = str(exc)[:200]
+            _last_vod_status["url"] = url
             if attempt < retries - 1:
                 await asyncio.sleep(0.5 * (2 ** attempt))
                 continue
@@ -537,8 +563,8 @@ async def fetch_vod_home(
 ) -> Dict[str, Any]:
     """Fetch catalog page from /api/home with client-side mediaType filter when genre is set."""
     norm_type = normalize_media_type(media_type)
-    clean_genre = (genre or "").strip()
-    if clean_genre in ("Tất cả", "All", "all"):
+    clean_genre = (genre or "").replace("+", " ").strip()
+    if clean_genre.lower() in ("tất cả", "tat ca", "all", ""):
         clean_genre = ""
     clean_query = (query or "").strip()
     page_num = max(1, int(page or 1))
@@ -569,16 +595,33 @@ async def fetch_vod_home(
         }
 
     items = list(data.get("list") or [])
+    more = bool(data.get("more"))
     # Film4k backend ignores `type` when `genre` is supplied; filter client-side.
     if clean_genre and norm_type in ("movie", "tv"):
         items = [it for it in items if normalize_media_type(it.get("mediaType")) == norm_type]
+        # If page yielded 0 matching items while more pages exist, scan up to 2 subsequent pages.
+        next_page = page_num
+        scans = 0
+        while not items and more and scans < 2:
+            next_page += 1
+            scans += 1
+            next_params = dict(params, page=next_page)
+            n_status, n_data = await _get_json_with_retry("/api/home", params=next_params, retries=2)
+            if n_status != 200 or not isinstance(n_data, dict):
+                break
+            n_items = [
+                it for it in (n_data.get("list") or [])
+                if normalize_media_type(it.get("mediaType")) == norm_type
+            ]
+            items.extend(n_items)
+            more = bool(n_data.get("more"))
 
     result = {
         "list": items,
         "genres": data.get("genres") or [],
         "page": int(data.get("page") or page_num),
         "total": int(data.get("total") or len(items)),
-        "more": bool(data.get("more")),
+        "more": more,
         "status": 200,
     }
     if use_cache:
